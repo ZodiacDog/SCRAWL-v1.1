@@ -5,7 +5,12 @@
 //! rosetta decompile <file.synapse | -x <hex>>         canonical ROSETTA text
 //! rosetta list <file.rosetta>                         each instruction: text | mnemonic | bytes
 //! rosetta run <file.rosetta>                          compile and execute on the SCRAWL VM
+//! rosetta check <file.rosetta>                        compile only; exit 0 if it compiles
+//! rosetta --version                                   crate and ROSETTA language versions
 //! ```
+//!
+//! Errors and notes go to stderr as `<file>: line <N>: ...`, so other tools
+//! (for example Code Cleaner) can read them.
 //!
 //! SCRAWL created by M. L. McKnight / ML Innovations Research Lab.
 //! Contributor: Korg (AI assistant, Grok Bot).
@@ -21,7 +26,9 @@ const USAGE: &str = "usage:
   rosetta compile <file.rosetta> [-o <out.synapse>]
   rosetta decompile <file.synapse | -x <hex>>
   rosetta list <file.rosetta>
-  rosetta run <file.rosetta>";
+  rosetta run <file.rosetta>
+  rosetta check <file.rosetta>
+  rosetta --version";
 
 fn read_source(path: &str) -> Result<rosetta::Program, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
@@ -85,6 +92,22 @@ fn main_inner(args: &[String]) -> Result<(), String> {
             println!(
                 "frame: {} bytes",
                 rosetta::encode(&program.instructions).len()
+            );
+        }
+        ("check", Some(path)) => {
+            let program = read_source(path)?;
+            println!(
+                "{}: ok, {} instructions, {} byte frame",
+                path,
+                program.instructions.len(),
+                rosetta::encode(&program.instructions).len()
+            );
+        }
+        ("--version" | "-V" | "version", None) => {
+            println!(
+                "rosetta {} (ROSETTA {})",
+                env!("CARGO_PKG_VERSION"),
+                rosetta::ROSETTA_VERSION
             );
         }
         ("run", Some(path)) => {

@@ -37,6 +37,9 @@ jobs:
         cargo run --bin rosetta -- run self/programs/identity_chain.rosetta
         cargo run --bin rosetta -- run self/programs/consensus_round.rosetta
         cargo run --bin rosetta -- run self/programs/fused_attention.rosetta
+        cargo run --bin rosetta -- run self/programs/countdown.rosetta
+        cargo run --bin rosetta -- check self/programs/countdown.rosetta
+        cargo run --bin rosetta -- --version
 
     - name: Check zero runtime dependencies
       # Pure Python so this step is not bash-specific (Windows runners use pwsh).
