@@ -1,0 +1,30 @@
+# ═══════════════════════════════════════════════════════════════
+# SCRAWL-in-SCRAWL: Countdown with labels (ROSETTA v1.4)
+#
+# A counted loop and a forward branch, written with labels instead of
+# instruction numbers. The compiler turns each label into the index of
+# the instruction that follows it.
+#
+# Expected output: yields 3, 2, 1, then 0.
+#
+# Created by M. L. McKnight / ML Innovations Research Lab · 2026
+# Contributor: Korg (AI assistant, Grok Bot)
+# ═══════════════════════════════════════════════════════════════
+
+# R1 starts at 0, so compare-and-swap sets it to 3 (and R9 to 1).
+# SCRAWL has no immediate load yet; this is the one way to set a register.
+R9 = state.compare_and_swap(R1, expected=0, new=3)
+
+top:
+yield R1
+loop R1: goto top        # R1 = R1 - 1; jump back while R1 > 0
+
+# R1 is now 0, so the branch takes the else target.
+if R1: goto failed else: goto done
+
+failed:
+trap(1)
+
+done:
+yield R1
+halt
