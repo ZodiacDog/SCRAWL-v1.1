@@ -51,7 +51,7 @@ Phrases 1–4 are implemented in this crate. Phrases 5–16 are specified here f
 | 12 | **Handshake at Beef** | `IdentityHandshake.initiate(seed, depth)`, `.respond(...)`, `.derive_shared_key_with_lexicon(...)`. Usual example seed `0xBEEF`. | Phrase 17c / 3 wt. vs that Python block 230c / 16 wt (**93% / 81%**). | Host API, not a VM program. |
 | 13 | **Delta the State** | After a shared baseline: `sender.compress(state)` / `receiver.decompress(compressed)` / equality check. | Phrase 15c / 3 wt. vs the three-line body 105c / 10 wt (**86% / 70%**). | Host API. |
 | 14 | **Encode the Frame** | `SynapseEncoder.encode_frame(...)` then `SynapseDecoder.decode_frame(...)`. | Phrase 16c / 3 wt. vs the four-line Python block 140c / 13 wt (**89% / 77%**). | Host API. |
-| 15 | **Rosetta Roundtrip** | `compile_program` → encode → decode → `decompile` → `vm.execute`. Requires the unpublished Python ROSETTA compiler. | Phrase 18c / 2 wt. vs an 8-line host pipeline 282c / 27 wt (**~94% / ~93%**). | Not implemented here (no compiler in this repo). |
+| 15 | **Rosetta Roundtrip** | `compile_program` → encode → decode → `decompile` → `vm.execute`. Originally written against the unpublished Python ROSETTA compiler; the Rust ROSETTA v1.3 compiler (`src/rosetta.rs`) now provides the pipeline. | Phrase 18c / 2 wt. vs an 8-line host pipeline 282c / 27 wt (**~94% / ~93%**). | Pipeline implemented in `src/rosetta.rs`; not a `LEX_CALL` idiom in 1.0. |
 | 16 | **Gnomon Walk** | Loop: `a_sq = ml_gnomon_update(a_sq, a)` then `ml_algebraic_verify(...)`. | A short phrase for the “walk the chain and check the identity” ritual. | Host API. |
 
 A natural additional name, already used in earlier docs, is **`fused_attention`**. Keep that macro name rather than renaming it; it is not a numbered Idioms 1.0 built-in until an expansion is frozen.
@@ -132,7 +132,7 @@ After a successful identity handshake, an agent may publish a lexicon delta: new
 | SYNAPSE flag `0x01` | Implemented |
 | Lexicon fingerprint in `derive_shared_key_with_lexicon` | Implemented |
 | Idioms 5–16 as `LEX_CALL` | Specified only |
-| ROSETTA text parser / compiler | Not in this repository |
+| ROSETTA text form `lex.call("<phrase>")` / `lex.call(id=N)` | Implemented in the ROSETTA v1.3 compiler (`src/rosetta.rs`; see [ROSETTA.md](ROSETTA.md)) |
 
 ```bash
 cargo test

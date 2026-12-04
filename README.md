@@ -1,17 +1,17 @@
-# SCRAWL v1.2
+# SCRAWL v1.3
 
 **Structured Compressed Runtime for Agent-to-Agent Workload Language**
 
 ```
-Rust implementation · 84-opcode ISA + LEX_CALL idioms · zero runtime dependencies
+Rust implementation · 84-opcode ISA + LEX_CALL idioms · ROSETTA compiler · zero runtime dependencies
 ```
 
 SCRAWL is a binary instruction set and runtime for AI agent communication. Where existing protocols treat agent messages as text to be parsed, SCRAWL treats them as programs to be executed — 84 opcodes across six domains, transmitted in a compact binary wire format, with delta compression derived from the ML Identity equation. One agent compiles intent into SCRAWL instructions; the receiving agent executes them directly on a register-based VM.
 
-This repository is the **Rust implementation** (plus documentation and ROSETTA *source* examples). The Python reference core (`python/src/`, the ROSETTA compiler, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
+This repository is the **Rust implementation**, including the **ROSETTA v1.3 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
 
 **Creator:** M. L. McKnight / ML Innovations Research Lab  
-**v1.2 contributor:** Korg (AI assistant, Grok Bot) — fixes and the idiom layer
+**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3 ROSETTA compiler
 
 ## Quick Start
 
@@ -22,6 +22,7 @@ cargo test
 cargo test --release
 cargo run --example heartbeat
 cargo run --example idioms
+cargo run --bin rosetta -- run self/programs/consensus_round.rosetta
 ```
 
 **5-line agent heartbeat (Rust):**
@@ -46,12 +47,38 @@ assert_eq!(vm.registers.get_reg(1), 1); // chain recomputed from seed and matche
 
 `I_VERIFY` recomputes `ml_identity_chain(seed, depth)` and the fingerprint and compares them to the stored baseline. A tampered chain fails verification.
 
+**The same heartbeat in ROSETTA text** (compiled by `src/rosetta.rs`):
+
+```text
+CR0 = identity.derive(seed=0xCAFE, depth=16)
+R1 = identity.verify(CR0, R0)
+yield R1
+halt
+```
+
+Save those four lines as `heartbeat.rosetta`, then:
+
+```bash
+cargo run --bin rosetta -- list heartbeat.rosetta     # text | mnemonic | SYNAPSE bytes
+cargo run --bin rosetta -- run heartbeat.rosetta      # yielded: [1]
+```
+
+## ROSETTA: compile and decompile
+
+ROSETTA is SCRAWL's readable text. `src/rosetta.rs` compiles it to SCRAWL instructions and SYNAPSE frames and decompiles frames back to canonical text; every decoded instruction round-trips byte for byte. It reads the ROSETTA v1.1 text forms, so existing `.rosetta` programs keep compiling, and adds the readable forms chosen on 2026-12-04:
+
+- `consensus.vote(proposal=1, agent=0, vote=APPROVE)`: every field named, compiled to the VM layout `(proposal, agent, vote)`. The v1.1 positional `consensus.vote(proposal_1, vote=APPROVE, evidence=R2)` is legacy.
+- `lex.call("Heartbeat at Cafe")` or `lex.call(id=1)`: a Darmok idiom as one `LEX_CALL` (`60 01 01 01`).
+
+Where v1.1 put operands in a different order from what the VM reads (`state.restore`, `identity.chain`, `tensor.reduce`), v1.3 emits the VM's order. The full language reference, the 84-opcode form table, the v1.1 differences and the limits are in [docs/ROSETTA.md](docs/ROSETTA.md).
+
 ## What's in this repo vs. what isn't
 
 | Included | Not included |
 |----------|----------------|
 | Rust crate (`src/`, `examples/`, `benches/`, `tests/`) | Python package `src/*.py` (opcodes, vm, rosetta, …) |
-| SYNAPSE encoder/decoder, identity, VM, idiom registry | ROSETTA compiler (`rosetta.py`) — `.rosetta` files are source only |
+| SYNAPSE encoder/decoder, identity, VM, idiom registry | The Python ROSETTA v1.1 compiler (`rosetta.py`) |
+| ROSETTA v1.3 compiler / decompiler in Rust (`src/rosetta.rs`, `rosetta` CLI) | |
 | Unit + integration tests (`cargo test`) | The 552 Python tests (`test_scrawl.py`, `test_v11.py`, `flux_scrawl_tests.py`) |
 | `benchmarks/bench_scrawl.py` (source) | A runnable Python benchmark — that file imports the unpublished `src` package |
 | `docs/IDIOMS.md` and a working LEX_CALL implementation | FLUX 2.0 (`flux_scrawl.py`) |
@@ -104,8 +131,8 @@ Agents include the 8-byte lexicon fingerprint in `IdentityHandshake::derive_shar
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                    ROSETTA v1.1                      │
-│     Human-readable form (compiler not in this repo)  │
+│                    ROSETTA v1.3                      │
+│     Human-readable form (src/rosetta.rs + CLI)       │
 │     84 opcodes + Idioms 1.0 macro / LEX_CALL layer   │
 ├─────────────────────────────────────────────────────┤
 │                   SYNAPSE v1.0                       │
@@ -113,7 +140,7 @@ Agents include the 8-byte lexicon fingerprint in `IdentityHandshake::derive_shar
 │     Magic | Version | Flags | SeqID | Payload | CRC  │
 │     Flag 0x01 = frame may contain LEX_CALL           │
 ├─────────────────────────────────────────────────────┤
-│                  SCRAWL VM v1.2                      │
+│                  SCRAWL VM v1.3                      │
 │     Register-based execution engine                  │
 │     256 GP + 64 tensor + 16 context registers        │
 │     Unimplemented opcodes trap (not silent NOPs)     │
@@ -160,6 +187,8 @@ scrawl/
 │   ├── registers.rs
 │   ├── synapse.rs
 │   ├── idioms.rs               # SCRAWL Idioms 1.0
+│   ├── rosetta.rs              # ROSETTA v1.3 compiler / decompiler
+│   ├── bin/rosetta.rs          # rosetta CLI
 │   └── vm.rs
 ├── examples/
 │   ├── heartbeat.rs
@@ -167,8 +196,9 @@ scrawl/
 ├── tests/
 ├── benches/                    # Criterion (cargo bench)
 ├── benchmarks/                 # Python bench source (requires unpublished src/)
-├── self/programs/              # ROSETTA examples (compiler not in this repo)
+├── self/programs/              # ROSETTA example programs
 ├── docs/IDIOMS.md
+├── docs/ROSETTA.md
 ├── README.md
 ├── BENCHMARKS.md
 ├── CHANGELOG.md
@@ -192,6 +222,6 @@ Apache License 2.0 — use it, modify it, ship it. See [LICENSE](LICENSE).
 
 ---
 
-**ML Innovations Research Lab** · M. L. McKnight · ml.innovation.research.lab@gmail.com · 662-295-2269 · Pheba, Mississippi · 2026
+**ML Innovations Research Lab** · M. L. McKnight · ml.innovations.research.lab@gmail.com · 662-295-2269 · Pheba, Mississippi · 2026
 
 *Built on the ML Identity — discovered 1999, Raymond High School, Mississippi*

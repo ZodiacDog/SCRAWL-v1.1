@@ -20,9 +20,10 @@ consensus.propose(proposal_1, data=R0, agents=[agent_0, agent_1, agent_2])
 consensus.quorum(proposal_1, threshold=0.67)
 
 # ── All three agents vote APPROVE ──
-consensus.vote(proposal_1, agent=agent_0, vote=APPROVE)
-consensus.vote(proposal_1, agent=agent_1, vote=APPROVE)
-consensus.vote(proposal_1, agent=agent_2, vote=APPROVE)
+# Canonical ROSETTA v1.3 vote form: every field named (proposal, agent, vote).
+consensus.vote(proposal=1, agent=0, vote=APPROVE)
+consensus.vote(proposal=1, agent=1, vote=APPROVE)
+consensus.vote(proposal=1, agent=2, vote=APPROVE)
 
 # ── Commit: quorum met (3/3 > 67%) ──
 R1 = consensus.commit(proposal_1)

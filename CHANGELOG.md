@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.3.0] — 2026-12-04
+
+Created by M. L. McKnight / ML Innovations Research Lab. ROSETTA compiler by Korg (AI assistant, Grok Bot), contributor.
+
+### Added
+
+- **ROSETTA v1.3 compiler and decompiler in Rust** (`src/rosetta.rs`, zero runtime dependencies). Before this release the repository had no ROSETTA compiler; `.rosetta` files were source only. It compiles text to instructions and SYNAPSE frames (`compile`, `compile_program`, `compile_to_frame`, `encode`) and decompiles frames to canonical text (`decompile`, `decompile_frame`). Compilation is strict: an unknown line is an error with its line number, never dropped. Full reference: [docs/ROSETTA.md](docs/ROSETTA.md).
+- **`rosetta` command-line tool** (`src/bin/rosetta.rs`): `compile`, `decompile` (file or `-x` hex), `list` (text, mnemonic and bytes per instruction) and `run` (execute on the VM).
+- All ROSETTA v1.1 text forms (from the Python `rosetta.py` patterns), so existing programs keep compiling, plus forms v1.1 lacked: `loop R1: goto N` (`X_LOOP`), `state.watch(...)` (`S_WATCH`), `R6 = state.compare_and_swap(R5, expected=E, new=N)`, `CR0 = identity.establish_baseline(seed=S, depth=D)`, and the raw form `MNEMONIC(operands)` for any instruction.
+- **Canonical vote form** (decided 2026-12-04): `consensus.vote(proposal=1, agent=0, vote=APPROVE)`, every field named, any order, compiled to the VM layout `(proposal, agent, vote)`. `evidence=` is accepted and noted as not carried. The v1.1 positional form `consensus.vote(proposal_N, vote=V, evidence=R)` still compiles with its v1.1 bytes and is reported as legacy.
+- **Darmok idiom text form** (decided 2026-12-04): `lex.call("Heartbeat at Cafe")` / `lex.call(id=N)` with named parameters, compiled to exactly the `LEX_CALL` bytes `idioms::lex_call` produces (`60 01 01 01` for id 1 with defaults). Host-level id 4 and unknown phrases or ids are compile errors.
+- The three ROSETTA v1.1 built-in macros (`fused_attention`, `identity_check`, `state_checkpoint`), now expanded in full.
+- `tests/rosetta.rs` and new unit tests: round-trips for every form, the published byte strings, idioms 1-3, the three example programs, and the v1.3 layout changes. CI now runs the three example programs through the `rosetta` tool.
+
+### Changed
+
+- Where ROSETTA v1.1 put operands in a different order from what the VM reads, the compiler now emits the VM's order: `R7 = state.restore(snapshot_1)` is `(1, 7)`, `R3 = identity.chain(CR0)` is `(0, 3)`, `TR1 = tensor.reduce(TR0, op=MEAN)` is `(1, 0, 1)` (with `axis=` carried after the op). See the table in docs/ROSETTA.md.
+- `self/programs/consensus_round.rosetta` uses the canonical vote form. Its `agent=agent_N` vote lines did not compile with ROSETTA v1.1.
+- Register operands are checked against their bank (R0-R255, TR0-TR63, CR0-CR15) at compile time.
+- Contact email corrected to `ml.innovations.research.lab@gmail.com` (with the s) in the crate metadata, docs and Word document.
+
+### Fixed (VM)
+
+- `X_BRANCH` honors its else target: with three operands, it jumps to operand 2 when the condition register is 0. Two-operand branches fall through as before. (ROSETTA's `if R0: goto 2 else: goto 3` encoded the else target, but the v1.2 VM ignored it.)
+- `S_EVICT` with an index outside TR0-TR63 traps instead of panicking.
+
+### Not changed
+
+- The 84-opcode ISA, SYNAPSE format, Idioms 1.0 lexicon and fingerprint, and the set of VM-implemented opcodes (39 of 84 plus `LEX_CALL`) are unchanged.
+- `tensor.einsum` has no readable form (its expression is a string and SYNAPSE has no string operand type). The Python core is still not in this repository.
+
 ## [1.2.0] — 2026-11-22
 
 Local working tree. Not yet published to GitHub.
