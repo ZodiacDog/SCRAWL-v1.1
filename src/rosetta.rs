@@ -1,4 +1,4 @@
-//! ROSETTA v1.3: text compiler and decompiler for SCRAWL.
+//! ROSETTA v1.4: text compiler and decompiler for SCRAWL.
 //!
 //! ROSETTA ("Readable Output System for Evaluating Transparent Transactions in
 //! Agents") is SCRAWL's readable text form. This module compiles ROSETTA text
@@ -18,6 +18,9 @@
 //!   example `X_FORK(1, 2)`. The decompiler falls back to that form when an
 //!   instruction's operands do not fit a readable form, so every decoded
 //!   instruction round-trips byte for byte.
+//! * v1.4: labels. A line `top:` names the next instruction; `goto top`,
+//!   `loop R1: goto top` and `call top` resolve to its index. The decompiler
+//!   writes generated labels (`L3:`) for jump targets inside the program.
 //!
 //! ```rust
 //! use scrawl::rosetta;
@@ -36,7 +39,7 @@
 //! ```
 //!
 //! SCRAWL created by M. L. McKnight / ML Innovations Research Lab, 2026.
-//! ROSETTA v1.3 compiler: Korg (AI assistant, Grok Bot), contributor.
+//! ROSETTA v1.3/v1.4 compiler: Korg (AI assistant, Grok Bot), contributor.
 
 use std::fmt;
 
@@ -45,7 +48,7 @@ use crate::opcodes::*;
 use crate::synapse::{Instruction, Operand, SynapseDecoder, SynapseEncoder, SYNAPSE_FLAG_LEXICON};
 
 /// Version of the ROSETTA text language implemented here.
-pub const ROSETTA_VERSION: &str = "1.3";
+pub const ROSETTA_VERSION: &str = "1.4";
 
 /// Register bank sizes in the v1.2 VM (`registers.rs`): R0-R255, TR0-TR63, CR0-CR15.
 pub const GENERAL_REGISTERS: i64 = 256;
@@ -1271,13 +1274,203 @@ fn compile_line_at(
     Ok(out)
 }
 
+// ═══════════════════════════════════════════════════════════════
+// LABELS (v1.4)
+// ═══════════════════════════════════════════════════════════════
+
+/// Words that cannot be label names, because they start or end a statement.
+pub const RESERVED_LABEL_NAMES: &[&str] = &[
+    "if", "else", "goto", "loop", "call", "return", "yield", "halt", "nop", "abort", "trap",
+];
+
+fn is_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A number-like target token: a decimal or hex integer, or v1.1's `func_XXXX`.
+fn is_numeric_target(tok: &str) -> bool {
+    parse_int(tok).is_some()
+        || tok
+            .strip_prefix("func_")
+            .is_some_and(|h| !h.is_empty() && i64::from_str_radix(h, 16).is_ok())
+}
+
+/// If `text` (comment stripped, trimmed) is a label definition `name:`,
+/// return the name. Any identifier followed by a colon is a definition; a bad
+/// name is reported by [`label_name_problem`].
+fn label_definition(text: &str) -> Option<&str> {
+    let name = text.strip_suffix(':')?.trim_end();
+    if is_ident(name) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Why `name` cannot be a label, or `None` if it can.
+pub fn label_name_problem(name: &str) -> Option<String> {
+    if !is_ident(name) {
+        return Some(format!(
+            "'{}' is not a label name (use letters, digits and _, starting with a letter or _)",
+            name
+        ));
+    }
+    if RESERVED_LABEL_NAMES.contains(&name) {
+        return Some(format!(
+            "'{}' is a ROSETTA keyword and cannot be a label",
+            name
+        ));
+    }
+    if parse_reg_token(name).is_some() {
+        return Some(format!(
+            "'{}' reads as a register and cannot be a label",
+            name
+        ));
+    }
+    if is_numeric_target(name) {
+        return Some(format!(
+            "'{}' reads as a numeric call target (func_XXXX) and cannot be a label",
+            name
+        ));
+    }
+    None
+}
+
+/// Replace label references after `goto` and `call` with instruction indexes.
+/// With `labels = None` (the first pass), every reference becomes 0, since
+/// only the instruction count matters then.
+fn resolve_labels(
+    text: &str,
+    labels: Option<&std::collections::HashMap<String, usize>>,
+    used: &mut Vec<String>,
+) -> Result<String, String> {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = text[i..].chars().next().unwrap_or(' ');
+        if c == '"' {
+            in_str = !in_str;
+        }
+        let boundary = i == 0 || {
+            let p = b[i - 1] as char;
+            !(p.is_ascii_alphanumeric() || p == '_' || p == '.')
+        };
+        if !in_str && boundary {
+            let kw = ["goto", "call"]
+                .into_iter()
+                .find(|k| text[i..].starts_with(k) && text[i + k.len()..].starts_with([' ', '\t']));
+            if let Some(kw) = kw {
+                let mut j = i + kw.len();
+                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < b.len() && ((b[k] as char).is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                let tok = &text[j..k];
+                out.push_str(&text[i..j]);
+                if is_ident(tok) && !is_numeric_target(tok) {
+                    let index = match labels {
+                        None => 0,
+                        Some(map) => *map
+                            .get(tok)
+                            .ok_or_else(|| format!("undefined label '{}'", tok))?,
+                    };
+                    used.push(tok.to_string());
+                    out.push_str(&index.to_string());
+                } else {
+                    out.push_str(tok);
+                }
+                i = k;
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    Ok(out)
+}
+
 /// Compile a ROSETTA program, keeping the compiler's notes.
+///
+/// A line `name:` defines a label at the index of the next instruction, and
+/// `goto name`, `loop R1: goto name` and `call name` jump there. Labels are
+/// resolved in two passes, so a jump can point forward.
 pub fn compile_program(source: &str) -> Result<Program, CompileError> {
+    use std::collections::HashMap;
+    let lines: Vec<(usize, &str)> = source
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, strip_comment(l).trim()))
+        .collect();
+    let err = |line: usize, text: &str, message: String| CompileError {
+        line,
+        text: text.to_string(),
+        message,
+    };
+
+    // Pass 1: label positions.
+    let mut labels: HashMap<String, usize> = HashMap::new();
+    let mut defined_on: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    for &(num, text) in &lines {
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(name) = label_definition(text) {
+            if let Some(why) = label_name_problem(name) {
+                return Err(err(num, text, why));
+            }
+            if let Some(first) = defined_on.get(name) {
+                return Err(err(
+                    num,
+                    text,
+                    format!("label '{}' is already defined on line {}", name, first),
+                ));
+            }
+            labels.insert(name.to_string(), count);
+            defined_on.insert(name.to_string(), num);
+            order.push(name.to_string());
+            continue;
+        }
+        let resolved =
+            resolve_labels(text, None, &mut Vec::new()).map_err(|m| err(num, text, m))?;
+        let mut scratch = Vec::new();
+        count += compile_statement(&resolved, &mut scratch)
+            .map_err(|m| err(num, text, m))?
+            .len();
+    }
+
+    // Pass 2: compile with real targets.
     let mut instructions = Vec::new();
     let mut notes = Vec::new();
-    for (i, line) in source.lines().enumerate() {
-        instructions.extend(compile_line_at(line, i + 1, &mut notes)?);
+    let mut used = Vec::new();
+    for &(num, text) in &lines {
+        if text.is_empty() || label_definition(text).is_some() {
+            continue;
+        }
+        let resolved =
+            resolve_labels(text, Some(&labels), &mut used).map_err(|m| err(num, text, m))?;
+        let mut msgs = Vec::new();
+        instructions
+            .extend(compile_statement(&resolved, &mut msgs).map_err(|m| err(num, text, m))?);
+        notes.extend(msgs.into_iter().map(|message| Note { line: num, message }));
     }
+    for name in order {
+        if !used.contains(&name) {
+            notes.push(Note {
+                line: defined_on[&name],
+                message: format!("label '{}' is defined but never used", name),
+            });
+        }
+    }
+    notes.sort_by_key(|n| n.line);
     Ok(Program {
         instructions,
         notes,
@@ -1417,11 +1610,94 @@ pub fn decompile_instruction(inst: &Instruction) -> String {
     text.unwrap_or_else(|| raw_form(inst))
 }
 
-/// Decompile instructions to ROSETTA text, one line per instruction.
-pub fn decompile(instructions: &[Instruction]) -> String {
+/// Operand positions that hold an instruction index the VM jumps to.
+fn jump_operands(op: Opcode) -> &'static [usize] {
+    match op {
+        Opcode::Execution(ExecutionOp::Branch) => &[1, 2],
+        Opcode::Execution(ExecutionOp::Loop) => &[1],
+        Opcode::Execution(ExecutionOp::Call) => &[0],
+        _ => &[],
+    }
+}
+
+/// The name the decompiler gives a jump target: `L` and the instruction index.
+pub fn generated_label(index: usize) -> String {
+    format!("L{}", index)
+}
+
+/// Replace `keyword value` with `keyword name` where `value` is a whole token.
+fn replace_target(text: &str, keyword: &str, value: i64, name: &str) -> String {
+    let needle = format!("{} {}", keyword, value);
     let mut out = String::new();
-    for inst in instructions {
-        out.push_str(&decompile_instruction(inst));
+    let mut rest = text;
+    while let Some(at) = rest.find(&needle) {
+        let end = at + needle.len();
+        let before_ok = at == 0 || !is_word(rest[..at].chars().next_back().unwrap());
+        let after_ok = !rest[end..].starts_with(|c: char| is_word(c));
+        out.push_str(&rest[..at]);
+        if before_ok && after_ok {
+            out.push_str(keyword);
+            out.push(' ');
+            out.push_str(name);
+        } else {
+            out.push_str(&needle);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decompile instructions to ROSETTA text, one line per instruction.
+///
+/// Since v1.4, every jump target inside the program (`goto`, `loop`, `call`)
+/// gets a generated label (`L3:` before instruction 3), so the text stays
+/// readable and compiles back to the same bytes. Targets outside the program
+/// stay numeric.
+pub fn decompile(instructions: &[Instruction]) -> String {
+    let n = instructions.len();
+    let texts: Vec<String> = instructions.iter().map(decompile_instruction).collect();
+    let mut targets = std::collections::BTreeSet::new();
+    for (inst, text) in instructions.iter().zip(&texts) {
+        if *text == raw_form(inst) {
+            continue;
+        }
+        for &i in jump_operands(inst.opcode) {
+            if let Some(Operand::Int(v)) = inst.operands.get(i) {
+                if (0..=n as i64).contains(v) {
+                    targets.insert(*v as usize);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for i in 0..=n {
+        if targets.contains(&i) {
+            out.push_str(&generated_label(i));
+            out.push_str(":\n");
+        }
+        if i == n {
+            break;
+        }
+        let inst = &instructions[i];
+        let mut text = texts[i].clone();
+        if text != raw_form(inst) {
+            let kw = if matches!(inst.opcode, Opcode::Execution(ExecutionOp::Call)) {
+                "call"
+            } else {
+                "goto"
+            };
+            let mut seen = Vec::new();
+            for &j in jump_operands(inst.opcode) {
+                if let Some(Operand::Int(v)) = inst.operands.get(j) {
+                    if targets.contains(&(*v as usize)) && *v >= 0 && !seen.contains(v) {
+                        seen.push(*v);
+                        text = replace_target(&text, kw, *v, &generated_label(*v as usize));
+                    }
+                }
+            }
+        }
+        out.push_str(&text);
         out.push('\n');
     }
     out

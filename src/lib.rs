@@ -5,7 +5,7 @@
 //! Binary instruction set and runtime for AI agent communication.
 //! 84 base opcodes across 6 domains, LEX_CALL (0x60) Darmok-style idioms,
 //! register-based VM, delta compression from the ML Identity equation,
-//! SYNAPSE binary wire format, and the ROSETTA v1.3 text compiler and
+//! SYNAPSE binary wire format, and the ROSETTA v1.4 text compiler and
 //! decompiler ([`rosetta`]).
 //!
 //! This crate is the Rust implementation. The Python reference core

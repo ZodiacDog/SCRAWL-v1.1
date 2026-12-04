@@ -412,3 +412,119 @@ fn evict_out_of_bank_traps_instead_of_panicking() {
     assert!(!r.success);
     assert!(r.error_message.contains("outside the tensor bank"));
 }
+
+// ── v1.4 labels ──
+
+#[test]
+fn countdown_example_uses_labels_and_yields_3_2_1_0() {
+    let insts = assert_round_trip(&example("countdown.rosetta"));
+    assert_eq!(insts.len(), 7);
+    let (_, r) = run(&insts);
+    assert!(r.success, "{}", r.error_message);
+    assert_eq!(r.yielded_values, vec![3, 2, 1, 0]);
+}
+
+#[test]
+fn labels_compile_to_the_same_bytes_as_instruction_numbers() {
+    let labelled = "top:\nyield R1\nloop R1: goto top\nif R1: goto bad else: goto end\nbad:\ntrap(1)\nend:\nhalt\n";
+    let numbered = "yield R1\nloop R1: goto 0\nif R1: goto 3 else: goto 4\ntrap(1)\nhalt\n";
+    let a = rosetta::compile(labelled).unwrap();
+    let b = rosetta::compile(numbered).unwrap();
+    assert_eq!(rosetta::encode(&a), rosetta::encode(&b));
+}
+
+#[test]
+fn labels_count_macro_expansions_and_point_forward() {
+    // state_checkpoint expands to three instructions, so `after` is index 4.
+    let src = "if R0: goto after\nstate_checkpoint(R2, R3)\nafter:\nhalt\n";
+    let insts = rosetta::compile(src).unwrap();
+    assert_eq!(insts.len(), 5);
+    assert_eq!(
+        hex(&instruction_bytes(&insts[0])),
+        bytes_of("if R0: goto 4")
+    );
+}
+
+#[test]
+fn call_targets_can_be_labels() {
+    let src = "R2 = call double_check(R1)\nyield R2\nhalt\ndouble_check:\nR2 = identity.verify(CR0, R0)\nreturn\n";
+    let insts = assert_round_trip(src);
+    assert_eq!(
+        bytes_of("R2 = call 3(R1)"),
+        hex(&instruction_bytes(&insts[0]))
+    );
+    let text = rosetta::decompile(&insts);
+    assert!(text.starts_with("R2 = call L3(R1)\n"), "{}", text);
+    assert!(
+        text.contains("\nL3:\nR2 = identity.verify(CR0, R0)\n"),
+        "{}",
+        text
+    );
+}
+
+#[test]
+fn decompiler_generates_labels_only_for_targets_inside_the_program() {
+    let insts = rosetta::compile("if R0: goto 2 else: goto 9\nnop\nhalt\n").unwrap();
+    assert_eq!(
+        rosetta::decompile(&insts),
+        "if R0: goto L2 else: goto 9\nnop\nL2:\nhalt\n"
+    );
+    // A target equal to the program length (just past the end) gets a label too.
+    let insts = rosetta::compile("loop R1: goto 1\n").unwrap();
+    assert_eq!(rosetta::decompile(&insts), "loop R1: goto L1\nL1:\n");
+    assert_round_trip("loop R1: goto 1\n");
+    // decompile_instruction alone stays numeric.
+    assert_eq!(rosetta::decompile_instruction(&insts[0]), "loop R1: goto 1");
+}
+
+#[test]
+fn label_errors_name_the_line() {
+    let e = rosetta::compile("halt\nif R0: goto nowhere\n").unwrap_err();
+    assert_eq!(e.line, 2);
+    assert!(
+        e.message.contains("undefined label 'nowhere'"),
+        "{}",
+        e.message
+    );
+
+    let e = rosetta::compile("a:\nnop\na:\nhalt\n").unwrap_err();
+    assert_eq!(e.line, 3);
+    assert!(
+        e.message.contains("already defined on line 1"),
+        "{}",
+        e.message
+    );
+
+    for (src, why) in [
+        ("halt:\n", "keyword"),
+        ("R7:\n", "register"),
+        ("func_00A:\n", "numeric call target"),
+    ] {
+        let e = rosetta::compile(src).unwrap_err();
+        assert!(e.message.contains(why), "{}: {}", src, e.message);
+    }
+}
+
+#[test]
+fn unused_label_is_a_note_and_comments_are_ignored() {
+    let p = rosetta::compile_program("spare:   # never jumped to\nhalt  # goto nowhere\n").unwrap();
+    assert_eq!(p.instructions.len(), 1);
+    assert_eq!(p.notes.len(), 1);
+    assert_eq!(p.notes[0].line, 1);
+    assert!(p.notes[0].message.contains("never used"));
+}
+
+#[test]
+fn labels_do_not_touch_dotted_calls_or_strings() {
+    // `lex.call(` is not a `call` statement, and the phrase is not scanned.
+    let a = rosetta::compile("lex.call(\"Heartbeat at Cafe\")\n").unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].opcode, Opcode::Lexicon(LexiconOp::Call));
+}
+
+#[test]
+fn non_ascii_text_is_not_mangled_by_label_resolution() {
+    // The error must quote the line exactly as written.
+    let e = rosetta::compile("yield R1 é\n").unwrap_err();
+    assert_eq!(e.text, "yield R1 é");
+}

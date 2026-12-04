@@ -1,4 +1,4 @@
-# SCRAWL v1.3
+# SCRAWL v1.4
 
 **Structured Compressed Runtime for Agent-to-Agent Workload Language**
 
@@ -8,10 +8,10 @@ Rust implementation · 84-opcode ISA + LEX_CALL idioms · ROSETTA compiler · ze
 
 SCRAWL is a binary instruction set and runtime for AI agent communication. Where existing protocols treat agent messages as text to be parsed, SCRAWL treats them as programs to be executed — 84 opcodes across six domains, transmitted in a compact binary wire format, with delta compression derived from the ML Identity equation. One agent compiles intent into SCRAWL instructions; the receiving agent executes them directly on a register-based VM.
 
-This repository is the **Rust implementation**, including the **ROSETTA v1.3 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
+This repository is the **Rust implementation**, including the **ROSETTA v1.4 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
 
 **Creator:** M. L. McKnight / ML Innovations Research Lab  
-**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3 ROSETTA compiler
+**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3/v1.4 ROSETTA compiler
 
 ## Quick Start
 
@@ -24,6 +24,8 @@ cargo run --example heartbeat
 cargo run --example idioms
 cargo run --bin rosetta -- run self/programs/consensus_round.rosetta
 ```
+
+Install the `rosetta` tool on its own: `cargo install --git https://github.com/ZodiacDog/SCRAWL-v1.1 --tag v1.4.0 --bin rosetta`, or download a prebuilt binary (Linux, macOS, Windows) from the [releases page](https://github.com/ZodiacDog/SCRAWL-v1.1/releases).
 
 **5-line agent heartbeat (Rust):**
 
@@ -69,6 +71,7 @@ ROSETTA is SCRAWL's readable text. `src/rosetta.rs` compiles it to SCRAWL instru
 
 - `consensus.vote(proposal=1, agent=0, vote=APPROVE)`: every field named, compiled to the VM layout `(proposal, agent, vote)`. The v1.1 positional `consensus.vote(proposal_1, vote=APPROVE, evidence=R2)` is legacy.
 - `lex.call("Heartbeat at Cafe")` or `lex.call(id=1)`: a Darmok idiom as one `LEX_CALL` (`60 01 01 01`).
+- **Labels (v1.4):** a line `top:` names the next instruction, and `goto top`, `loop R1: goto top` and `call top` jump there. There is no counting of instruction numbers by hand. The decompiler writes generated labels (`L4:`), so decompiled frames stay readable. See `self/programs/countdown.rosetta`.
 
 Where v1.1 put operands in a different order from what the VM reads (`state.restore`, `identity.chain`, `tensor.reduce`), v1.3 emits the VM's order. The full language reference, the 84-opcode form table, the v1.1 differences and the limits are in [docs/ROSETTA.md](docs/ROSETTA.md).
 
@@ -78,7 +81,7 @@ Where v1.1 put operands in a different order from what the VM reads (`state.rest
 |----------|----------------|
 | Rust crate (`src/`, `examples/`, `benches/`, `tests/`) | Python package `src/*.py` (opcodes, vm, rosetta, …) |
 | SYNAPSE encoder/decoder, identity, VM, idiom registry | The Python ROSETTA v1.1 compiler (`rosetta.py`) |
-| ROSETTA v1.3 compiler / decompiler in Rust (`src/rosetta.rs`, `rosetta` CLI) | |
+| ROSETTA v1.4 compiler / decompiler in Rust (`src/rosetta.rs`, `rosetta` CLI) | |
 | Unit + integration tests (`cargo test`) | The 552 Python tests (`test_scrawl.py`, `test_v11.py`, `flux_scrawl_tests.py`) |
 | `benchmarks/bench_scrawl.py` (source) | A runnable Python benchmark — that file imports the unpublished `src` package |
 | `docs/IDIOMS.md` and a working LEX_CALL implementation | FLUX 2.0 (`flux_scrawl.py`) |
@@ -131,7 +134,7 @@ Agents include the 8-byte lexicon fingerprint in `IdentityHandshake::derive_shar
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                    ROSETTA v1.3                      │
+│                    ROSETTA v1.4                      │
 │     Human-readable form (src/rosetta.rs + CLI)       │
 │     84 opcodes + Idioms 1.0 macro / LEX_CALL layer   │
 ├─────────────────────────────────────────────────────┤
@@ -187,7 +190,7 @@ scrawl/
 │   ├── registers.rs
 │   ├── synapse.rs
 │   ├── idioms.rs               # SCRAWL Idioms 1.0
-│   ├── rosetta.rs              # ROSETTA v1.3 compiler / decompiler
+│   ├── rosetta.rs              # ROSETTA v1.4 compiler / decompiler
 │   ├── bin/rosetta.rs          # rosetta CLI
 │   └── vm.rs
 ├── examples/

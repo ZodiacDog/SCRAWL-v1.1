@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.4.0] — 2026-12-04
+
+Created by M. L. McKnight / ML Innovations Research Lab. Labels and release binaries by Korg (AI assistant, Grok Bot), contributor.
+
+### Added
+
+- **Labels in ROSETTA text (ROSETTA 1.4).** A line `name:` defines a label at the next instruction. `goto name`, `loop R1: goto name` and `call name` / `R2 = call name(R1)` resolve it to the instruction index the VM jumps to. Resolution is two-pass (forward references work) and counts macro expansions. Undefined labels, duplicate labels and reserved or register-like names are compile errors with line numbers. Unused labels are notes. Syntax decision and rules: [docs/ROSETTA.md](docs/ROSETTA.md#labels-v14-decided-2026-12-04).
+- **Generated labels in the decompiler.** `decompile` / `decompile_frame` print `L<index>:` before every in-program jump target and `goto L<index>` in the jump, so round-trips stay readable and byte-identical. `decompile_instruction` still prints numbers.
+- `self/programs/countdown.rosetta`: a labelled counted loop and branch, which yields `3, 2, 1, 0`. CI runs it.
+- `rosetta check <file>` (compile only, exit 0/1) and `rosetta --version`.
+- **Release workflow** (`.github/workflows/release.yml`): on each published release it builds `rosetta` for Linux x86_64, macOS arm64 and x86_64, and Windows x86_64. It attaches the archives and a `SHA256SUMS` file to the release.
+- 9 label tests (89 tests in total, up from 80).
+
+### Changed
+
+- `ROSETTA_VERSION` is `"1.4"`. Programs without labels compile to the same bytes as in 1.3.0. Decompiled text of programs with in-program jump targets now contains generated labels instead of numbers.
+
+### Not changed
+
+- The ISA, SYNAPSE format, VM and Idioms 1.0 are unchanged. Labels are text only.
+
 ## [1.3.0] — 2026-12-04
 
 Created by M. L. McKnight / ML Innovations Research Lab. ROSETTA compiler by Korg (AI assistant, Grok Bot), contributor.
