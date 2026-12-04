@@ -32,6 +32,12 @@ jobs:
         cargo run --example heartbeat
         cargo run --example idioms
 
+    - name: Compile and run the ROSETTA example programs
+      run: |
+        cargo run --bin rosetta -- run self/programs/identity_chain.rosetta
+        cargo run --bin rosetta -- run self/programs/consensus_round.rosetta
+        cargo run --bin rosetta -- run self/programs/fused_attention.rosetta
+
     - name: Check zero runtime dependencies
       # Pure Python so this step is not bash-specific (Windows runners use pwsh).
       run: |

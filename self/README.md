@@ -14,9 +14,18 @@ This directory contains ROSETTA pseudocode programs that exercise SCRAWL's core 
 
 ## Running
 
-These are ROSETTA pseudocode programs. The Python ROSETTA compiler (`src.rosetta.compile_program`) is **not included in this repository**, so they cannot be compiled from this tree alone. Equivalent Rust host programs for the heartbeat and consensus idioms are in `examples/`.
+These are ROSETTA programs. Compile and run them with the ROSETTA v1.3 compiler in this repository (`src/rosetta.rs`):
 
-If you have the unpublished Python core:
+```bash
+cargo run --bin rosetta -- run self/programs/identity_chain.rosetta
+cargo run --bin rosetta -- run self/programs/consensus_round.rosetta    # yielded: [1]
+cargo run --bin rosetta -- run self/programs/fused_attention.rosetta    # yielded: [1]
+cargo run --bin rosetta -- list self/programs/consensus_round.rosetta   # text | mnemonic | bytes
+```
+
+`tests/rosetta.rs` compiles, round-trips and runs all three. `consensus_round.rosetta` uses the canonical vote form `consensus.vote(proposal=1, agent=0, vote=APPROVE)`; its earlier `agent=agent_N` lines did not compile with ROSETTA v1.1. See [docs/ROSETTA.md](../docs/ROSETTA.md).
+
+With the unpublished Python core (ROSETTA v1.1), the equivalent was:
 
 ```python
 from src.rosetta import compile_program
