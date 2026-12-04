@@ -1,0 +1,88 @@
+name: Release binaries
+
+# Builds the `rosetta` command-line tool for each platform and attaches the
+# archives (and SHA256SUMS) to the GitHub release that triggered the run.
+# Created by M. L. McKnight / ML Innovations Research Lab.
+# Contributor: Korg (AI assistant, Grok Bot).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and upload (for example v1.4.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: rosetta ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu, exe: rosetta,     archive: tar.gz }
+          - { os: macos-latest,   target: aarch64-apple-darwin,     exe: rosetta,     archive: tar.gz }
+          - { os: macos-latest,   target: x86_64-apple-darwin,      exe: rosetta,     archive: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   exe: rosetta.exe, archive: zip }
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --bin rosetta --target ${{ matrix.target }}
+
+      - name: Smoke test (native targets)
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          target/${{ matrix.target }}/release/${{ matrix.exe }} --version
+          target/${{ matrix.target }}/release/${{ matrix.exe }} run self/programs/countdown.rosetta
+
+      - name: Package
+        shell: bash
+        run: |
+          name="rosetta-${TAG}-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md LICENSE docs/ROSETTA.md "$name/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          echo "ASSET=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and upload
+        run: |
+          cd dist
+          sha256sum rosetta-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" rosetta-* SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

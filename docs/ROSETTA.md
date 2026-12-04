@@ -1,7 +1,7 @@
-# ROSETTA v1.3: the SCRAWL text language and its compiler
+# ROSETTA v1.4: the SCRAWL text language and its compiler
 
 **SCRAWL** created by M. L. McKnight / ML Innovations Research Lab.
-ROSETTA v1.3 compiler and decompiler: Korg (AI assistant, Grok Bot), contributor.
+ROSETTA v1.3/v1.4 compiler and decompiler: Korg (AI assistant, Grok Bot), contributor.
 
 ROSETTA ("Readable Output System for Evaluating Transparent Transactions in Agents") is SCRAWL's
 readable text. Every SCRAWL instruction has a ROSETTA line; the compiler turns lines into SYNAPSE
@@ -13,10 +13,23 @@ zero runtime dependencies) and a command-line tool (`src/bin/rosetta.rs`). Befor
 ROSETTA compiler was the Python `rosetta.py` (ROSETTA v1.1), which is part of the unpublished
 Python core and is not in this repository.
 
+## Install the `rosetta` tool
+
+```bash
+# From source (needs Rust 1.70+):
+cargo install --git https://github.com/ZodiacDog/SCRAWL-v1.1 --tag v1.4.0 --bin rosetta
+rosetta --version        # rosetta 1.4.0 (ROSETTA 1.4)
+```
+
+Prebuilt binaries for Linux (x86_64), macOS (Apple silicon and Intel) and Windows (x86_64) are
+attached to each GitHub release from v1.4.0 on, with a `SHA256SUMS` file. The `release` workflow
+builds them from the tagged source.
+
 ## Quick start
 
 ```bash
 cargo run --bin rosetta -- run self/programs/consensus_round.rosetta
+cargo run --bin rosetta -- run self/programs/countdown.rosetta      # labels: yields [3, 2, 1, 0]
 cargo run --bin rosetta -- list self/programs/identity_chain.rosetta
 cargo run --bin rosetta -- compile self/programs/fused_attention.rosetta -o fused.synapse
 cargo run --bin rosetta -- decompile fused.synapse
@@ -28,9 +41,14 @@ cargo run --bin rosetta -- decompile -x "53 43 52 57 10 01 00 00 00 00 0b 01 60 
 | `compile <file> [-o <out>]` | Compiles to one SYNAPSE frame: hex on stdout, or binary to `<out>`. |
 | `decompile <file>` / `decompile -x <hex>` | Decodes a frame (CRC checked) and prints canonical ROSETTA. |
 | `list <file>` | One row per instruction: canonical text, mnemonic, SYNAPSE bytes. |
-| `run <file>` | Compiles and runs on the SCRAWL VM; prints success, yielded values and any trap. |
+| `run <file>` | Compiles and runs on the SCRAWL VM; prints success, yielded values and any trap. Exits 1 if the program traps. |
+| `check <file>` | Compiles only. Exits 0 and prints `ok` if the file compiles, 1 otherwise. |
+| `--version` | Prints the crate and ROSETTA language versions. |
 
-Compiler notes (legacy forms, values that are not carried) are printed on stderr.
+Compiler notes (legacy forms, values that are not carried, unused labels) are printed on stderr as
+`<file>: line <N>: note: <message>`. An error is printed as
+`<file>: line <N>: cannot compile '<text>': <message>` and the tool exits 1. Other tools, such as
+Code Cleaner, read these lines.
 
 From Rust:
 
@@ -74,6 +92,55 @@ and the `FORMS` table.
   instruction decompiles to text that compiles back to identical bytes.
 - **Frames.** `encode` sets the SYNAPSE lexicon flag (`0x01`) when the program contains
   `LEX_CALL`, as `idioms::encode_with_idioms` does.
+
+## Labels (v1.4, decided 2026-12-04)
+
+A line that is just a name and a colon defines a **label**. It names the index of the next
+instruction. `goto`, `loop` and `call` accept a label wherever they accept an instruction number:
+
+```text
+R9 = state.compare_and_swap(R1, expected=0, new=3)   # R1 = 3
+
+top:
+yield R1
+loop R1: goto top                 # yields 3, 2, 1
+
+if R1: goto failed else: goto done
+
+failed:
+trap(1)
+
+done:
+yield R1                          # yields 0
+halt
+```
+
+That is `self/programs/countdown.rosetta`. It compiles to the same bytes as the numbered version
+`loop R1: goto 1` / `if R1: goto 4 else: goto 5`.
+
+- **Syntax: `name:` alone on its line.** This was chosen over `@name` or `label name:` because it is
+  what assembly languages and most readers already know, it adds no new symbol, and `goto name`
+  reads as plain English. A comment may follow (`top:  # loop start`).
+- **Names**: letters, digits and `_`, starting with a letter or `_`. A name cannot be a keyword
+  (`if else goto loop call return yield halt nop abort trap`), cannot read as a register (`R7`,
+  `TR0`, `CR1`) and cannot read as a v1.1 call target (`func_00A`).
+- **Where labels go**: the targets of `if R: goto T [else: goto E]` (`X_BRANCH`),
+  `loop R: goto T` (`X_LOOP`) and `call T` / `R2 = call T(R1)` (`X_CALL`). These are the
+  instruction-index operands the VM jumps to. SCRAWL has no unconditional jump opcode. Other
+  operands named `entry=`, `handler=` or `targets=` (`execution.spawn`, `state.subscribe`,
+  `state.watch`, `execution.fork`) belong to opcodes the VM does not run yet, so they stay numbers.
+- **Resolution** is two-pass, so a label can be used before it is defined. A label counts
+  instructions, not lines, so a macro such as `state_checkpoint(...)` (three instructions) moves
+  later labels by three. A label after the last instruction is the program length, where the VM
+  stops.
+- **Errors**: an undefined label, a label defined twice (the message names the first line), and a
+  reserved or register-like name are compile errors with the line number. A label that nothing
+  jumps to is a **note**.
+- **Labels are text only.** Nothing about them is in the SYNAPSE bytes.
+- **Decompiler**: `decompile` and `decompile_frame` give every jump target inside the program a
+  generated label `L<index>` (`L4:` before instruction 4) and write `goto L4`, so decompiled
+  programs stay readable and compile back to identical bytes. Targets outside the program stay
+  numbers. `decompile_instruction` (one instruction, no context) prints numbers.
 
 ## The canonical readable forms (decided 2026-12-04)
 
@@ -279,4 +346,7 @@ Not in the table: `LEX_CALL` (`0x60`), written `lex.call(...)` (above). The VM r
 - the three `self/programs` examples: compile, round-trip, and run (consensus commits and yields
   1; fused attention yields 1; the identity chain yields the native fingerprint of seed `0xBEEF`,
   depth 16);
-- the v1.3 layout changes, legacy forms and their notes, and error messages.
+- the v1.3 layout changes, legacy forms and their notes, and error messages;
+- v1.4 labels: the countdown example (yields 3, 2, 1, 0), label and number forms giving identical
+  bytes, macros moving labels, call labels, generated labels in the decompiler, undefined /
+  duplicate / reserved names, and unused-label notes.
