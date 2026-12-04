@@ -1,9 +1,10 @@
-//! SCRAWL v1.2 Virtual Machine
+//! SCRAWL v1.3 Virtual Machine
 //!
 //! Register-based execution engine for SCRAWL instruction streams.
 //! v1.2: meaningful I_VERIFY, C_VOTE agent operands, C_COMMIT borrow fix,
 //! unimplemented opcodes trap (not silent NOPs), LEX_CALL expansion,
 //! additional straightforward opcode implementations.
+//! v1.3: X_BRANCH honors its else target; S_EVICT traps on an out-of-bank index.
 //!
 //! ML Innovations Research Lab · M. L. McKnight · Korg (AI assistant, Grok Bot) · 2026
 
@@ -256,9 +257,15 @@ impl ScrawlVM {
             }
             Opcode::Execution(ExecutionOp::Branch) => {
                 // If R[cond] != 0, jump to absolute instruction index target.
+                // v1.3: with a third operand (ROSETTA `if R: goto T else: goto E`),
+                // jump to E when R[cond] == 0. Two operands fall through as before.
                 if let (Some(cond), Some(target)) = (op_int(ops, 0), op_int(ops, 1)) {
                     if self.registers.get_reg(cond as u8) != 0 {
                         self.registers.pc = target as usize;
+                        return true;
+                    }
+                    if let Some(else_target) = op_int(ops, 2) {
+                        self.registers.pc = else_target as usize;
                         return true;
                     }
                 } else {
@@ -705,7 +712,12 @@ impl ScrawlVM {
             }
             Opcode::State(StateOp::Evict) => {
                 if let Some(idx) = op_int(ops, 0) {
-                    self.registers.tensor[idx as usize] = None;
+                    // v1.3: trap on an index outside TR0-TR63 instead of panicking.
+                    if idx >= 0 && (idx as usize) < self.registers.tensor.len() {
+                        self.registers.tensor[idx as usize] = None;
+                    } else {
+                        self.trap(result, format!("S_EVICT: TR{} is outside the tensor bank (TR0-TR63)", idx));
+                    }
                 } else {
                     self.trap(result, "S_EVICT requires tensor register index".into());
                 }
