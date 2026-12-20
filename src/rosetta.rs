@@ -48,7 +48,7 @@ use crate::opcodes::*;
 use crate::synapse::{Instruction, Operand, SynapseDecoder, SynapseEncoder, SYNAPSE_FLAG_LEXICON};
 
 /// Version of the ROSETTA text language implemented here.
-pub const ROSETTA_VERSION: &str = "1.4";
+pub const ROSETTA_VERSION: &str = "1.5";
 
 /// Register bank sizes in the v1.2 VM (`registers.rs`): R0-R255, TR0-TR63, CR0-CR15.
 pub const GENERAL_REGISTERS: i64 = 256;
@@ -60,7 +60,14 @@ pub const CONTEXT_REGISTERS: i64 = 16;
 // ═══════════════════════════════════════════════════════════════
 
 pub const COMPOSE_MODES: &[&str] = &["DOT", "HADAMARD", "OUTER", "CONCAT", "KRONECKER"];
-pub const DECOMPOSE_METHODS: &[&str] = &["SVD", "QR", "EIGEN", "IDENTITY"];
+pub const DECOMPOSE_METHODS: &[&str] = &["SVD", "QR", "EIGEN", "IDENTITY", "LU", "CHOLESKY"];
+pub const TRANSFORM_OPS: &[&str] = &[
+    "TRANSPOSE", "RELU", "SIGMOID", "TANH", "GELU", "SOFTMAX",
+    "EXP", "LOG", "SQRT", "ABS", "NEG", "DFT", "FFT",
+];
+pub const DTYPE_NAMES: &[&str] = &[
+    "F32", "F16", "I32", "I16", "I8", "U8", "BOOL", "F64", "BF16", "I64",
+];
 pub const REDUCE_OPS: &[&str] = &["SUM", "MEAN", "MAX", "MIN", "PROD"];
 pub const QUANTIZE_SCHEMES: &[&str] = &["NEAREST", "STOCHASTIC", "SYMMETRIC", "ASYMMETRIC"];
 pub const NORM_MODES: &[&str] = &["L1", "L2", "INF", "BATCH", "LAYER"];
@@ -148,7 +155,8 @@ const fn legacy(opcode: Opcode, template: &'static str, why: &'static str) -> Fo
 }
 
 use Opcode::{
-    Attention as A, Consensus as C, Execution as X, Identity as I, State as S, Tensor as T,
+    Attention as A, Consensus as C, Execution as X, Identity as I, Scalar as SC, State as S,
+    Tensor as T,
 };
 
 /// Every template form, in the order the decompiler prefers them.
@@ -157,9 +165,10 @@ pub const FORMS: &[Form] = &[
     // ── Tensor ──
     f(T(TensorOp::Compose), "{0:TR} = tensor.compose({1:TR}, {2:TR}, mode={3:COMPOSE})"),
     f(T(TensorOp::Decompose), "{0:TR} = tensor.decompose({1:TR}, method={2:DECOMPOSE})"),
-    f(T(TensorOp::Transform), "{0:TR} = tensor.transform({1:TR}, {2:TR})"),
+    f(T(TensorOp::Transform), "{0:TR} = tensor.transform({1:TR}, op={2:TRANSFORM})"),
     f(T(TensorOp::Reshape), "{0:TR} = tensor.reshape({1:TR}, shape={2:DIMS})"),
     f(T(TensorOp::Slice), "{0:TR} = tensor.slice({1:TR}, ranges={2:RANGES})"),
+    f(T(TensorOp::Slice), "{0:TR} = tensor.slice({1:TR}, ranges={2:RANGES}, steps={3:DIMS})"),
     f(T(TensorOp::Reduce), "{0:TR} = tensor.reduce({1:TR}, op={2:REDUCE})"),
     f(T(TensorOp::Reduce), "{0:TR} = tensor.reduce({1:TR}, axis={3:INT}, op={2:REDUCE})"),
     f(T(TensorOp::Quantize), "{0:TR} = tensor.quantize({1:TR}, bits={2:INT}, scheme={3:QUANTIZE})"),
@@ -168,9 +177,12 @@ pub const FORMS: &[Form] = &[
     f(T(TensorOp::Copy), "{0:TR} = tensor.copy({1:TR})"),
     f(T(TensorOp::Compare), "{0:R} = tensor.compare({1:TR}, {2:TR}, op={3:COMPARE})"),
     f(T(TensorOp::Compare), "{0:R} = tensor.compare({1:TR}, {2:TR})"),
-    f(T(TensorOp::Convert), "{0:TR} = tensor.convert({1:TR}, dtype={2:INT})"),
+    f(T(TensorOp::Convert), "{0:TR} = tensor.convert({1:TR}, dtype={2:DTYPE})"),
     f(T(TensorOp::Norm), "{0:TR} = tensor.normalize({1:TR}, mode={2:NORM})"),
     f(T(TensorOp::Random), "{0:TR} = tensor.random(shape={1:DIMS}, dist={2:INT})"),
+    f(T(TensorOp::Einsum), "{0:TR} = tensor.einsum({1:STR}, {2:TR})"),
+    f(T(TensorOp::Einsum), "{0:TR} = tensor.einsum({1:STR}, {2:TR}, {3:TR})"),
+    f(T(TensorOp::Einsum), "{0:TR} = tensor.einsum({1:STR}, {2:TR}, {3:TR}, {4:TR})"),
     // ── Attention ──
     f(A(AttentionOp::Route), "{3:TR} = attention.route(q={0:TR}, k={1:TR}, v={2:TR})"),
     f(A(AttentionOp::Mask), "{0:TR} = attention.mask({1:TR}, mode={2:MASK})"),
@@ -263,6 +275,24 @@ pub const FORMS: &[Form] = &[
     f(I(IdentityOp::Chain), "{1:R} = identity.chain({0:CR})"),
     f(I(IdentityOp::Chain), "{1:R} = identity.chain({0:CR}, depth={2:INT})"),
     f(I(IdentityOp::Split), "{0:CR} = identity.split(n={1:INT}, threshold={2:INT})"),
+    // ── Scalar Arithmetic (v1.5 extension: 0x70–0x7E) ──
+    f(SC(ScalarOp::Add), "{0:R} = scalar.add({1:R}, {2:R})"),
+    f(SC(ScalarOp::Sub), "{0:R} = scalar.sub({1:R}, {2:R})"),
+    f(SC(ScalarOp::Mul), "{0:R} = scalar.mul({1:R}, {2:R})"),
+    f(SC(ScalarOp::Div), "{0:R} = scalar.div({1:R}, {2:R})"),
+    f(SC(ScalarOp::Div), "{0:R} = scalar.div({1:R}, {2:R}, unsigned={3:INT})"),
+    f(SC(ScalarOp::Mod), "{0:R} = scalar.mod({1:R}, {2:R})"),
+    f(SC(ScalarOp::Mod), "{0:R} = scalar.mod({1:R}, {2:R}, unsigned={3:INT})"),
+    f(SC(ScalarOp::FAdd), "{0:R} = scalar.fadd({1:R}, {2:R})"),
+    f(SC(ScalarOp::FSub), "{0:R} = scalar.fsub({1:R}, {2:R})"),
+    f(SC(ScalarOp::FMul), "{0:R} = scalar.fmul({1:R}, {2:R})"),
+    f(SC(ScalarOp::FDiv), "{0:R} = scalar.fdiv({1:R}, {2:R})"),
+    f(SC(ScalarOp::FNeg), "{0:R} = scalar.fneg({1:R})"),
+    f(SC(ScalarOp::FSqrt), "{0:R} = scalar.fsqrt({1:R})"),
+    f(SC(ScalarOp::I2F), "{0:R} = scalar.i2f({1:R})"),
+    f(SC(ScalarOp::F2I), "{0:R} = scalar.f2i({1:R})"),
+    f(SC(ScalarOp::FCmp), "{0:R} = scalar.fcmp({1:R}, {2:R}, op={3:COMPARE})"),
+    f(SC(ScalarOp::FLoad), "{0:R} = scalar.fload({1:FLOAT})"),
 ];
 
 /// The canonical vote form (operands on the wire: proposal, agent, vote).
@@ -286,6 +316,7 @@ enum Kind {
     Int,
     Hex,
     Float,
+    Str,
     Mode(&'static [&'static str]),
     Agents,
     Dims,
@@ -306,6 +337,7 @@ impl Kind {
             "INT" => Kind::Int,
             "HEX" => Kind::Hex,
             "FLOAT" => Kind::Float,
+            "STR" => Kind::Str,
             "AGENTS" => Kind::Agents,
             "DIMS" => Kind::Dims,
             "RANGES" => Kind::Ranges,
@@ -316,6 +348,8 @@ impl Kind {
             "ARGS" => Kind::Args,
             "COMPOSE" => Kind::Mode(COMPOSE_MODES),
             "DECOMPOSE" => Kind::Mode(DECOMPOSE_METHODS),
+            "TRANSFORM" => Kind::Mode(TRANSFORM_OPS),
+            "DTYPE" => Kind::Mode(DTYPE_NAMES),
             "REDUCE" => Kind::Mode(REDUCE_OPS),
             "QUANTIZE" => Kind::Mode(QUANTIZE_SCHEMES),
             "NORM" => Kind::Mode(NORM_MODES),
@@ -614,6 +648,19 @@ fn scan_value(s: &str, pos: &mut usize, kind: Kind) -> Result<Option<Operand>, S
             Some(v) => Operand::Float(v),
             None => return Ok(None),
         },
+        Kind::Str => {
+            if !s[*pos..].starts_with('"') {
+                return Ok(None);
+            }
+            let rest = &s[*pos + 1..];
+            if let Some(end) = rest.find('"') {
+                let inner = rest[..end].to_string();
+                *pos += end + 2;
+                Operand::Str(inner)
+            } else {
+                return Err("unterminated string literal".into());
+            }
+        }
         Kind::Mode(table) => match scan_mode(s, pos, table) {
             Some(v) => Operand::Int(v),
             None => return Ok(None),
@@ -824,6 +871,9 @@ fn whole<T>(tok: &str, f: impl Fn(&str, &mut usize) -> Option<T>) -> Option<T> {
 
 /// A raw operand: integer, float, or `[int, ...]`.
 fn parse_raw_operand(tok: &str) -> Option<Operand> {
+    if tok.starts_with('"') && tok.ends_with('"') && tok.len() >= 2 {
+        return Some(Operand::Str(tok[1..tok.len() - 1].to_string()));
+    }
     if tok.starts_with('[') {
         return whole(tok, |s, p| scan_seq(s, p, '[', ']', int_item)).map(Operand::List);
     }
@@ -1187,13 +1237,7 @@ fn compile_statement(line: &str, notes: &mut Vec<String>) -> Result<Vec<Instruct
             return Ok(expand_macro(name, &vals));
         }
     }
-    if line.contains("tensor.einsum(") {
-        return Err(
-            "tensor.einsum's expr is a string, and SYNAPSE has no string operand type, so this \
-                    form cannot be encoded; write the operands raw, e.g. T_EINSUM(0, 1)"
-                .into(),
-        );
-    }
+
     // Raw form: MNEMONIC(operands)
     let head: String = line.chars().take_while(|c| is_word(*c)).collect();
     if !head.is_empty()
@@ -1538,6 +1582,7 @@ fn render_value(kind: Kind, op: &Operand) -> Option<String> {
         (Kind::Hex, Operand::Int(v)) if *v >= 0 => format!("0x{:04X}", v),
         (Kind::Hex, Operand::Int(v)) => v.to_string(),
         (Kind::Float, Operand::Float(v)) if v.is_finite() => format!("{:?}", v),
+        (Kind::Str, Operand::Str(s)) => format!("\"{}\"", s),
         (Kind::Mode(table), Operand::Int(v)) => mode_name(table, *v),
         (Kind::Snapshot, Operand::Int(v)) if *v >= 0 => format!("snapshot_{}", v),
         (Kind::Resource, Operand::Int(v)) if *v >= 0 => format!("resource_{}", v),
@@ -1579,6 +1624,7 @@ fn render_raw_operand(op: &Operand) -> String {
     match op {
         Operand::Int(v) => v.to_string(),
         Operand::Float(v) => format!("{:?}", v),
+        Operand::Str(s) => format!("\"{}\"", s),
         Operand::List(v) => format!(
             "[{}]",
             v.iter()
@@ -1757,6 +1803,7 @@ mod tests {
             Kind::Int => Operand::Int(i + 2),
             Kind::Hex => Operand::Int(0xCAFE),
             Kind::Float => Operand::Float(0.5),
+            Kind::Str => Operand::Str("ij,jk->ik".into()),
             Kind::Mode(_) => Operand::Int(1),
             Kind::Agents => Operand::List(vec![0, 1, 2]),
             Kind::Dims => Operand::List(vec![2, 3]),
@@ -1844,8 +1891,8 @@ mod tests {
                 opcodes.push(form.opcode);
             }
         }
-        // FORMS covers every base opcode except C_VOTE (special form) and T_EINSUM (no string operand).
-        assert_eq!(opcodes.len(), 82);
+        // FORMS covers every base opcode except C_VOTE (83) plus 15 v1.5 scalar opcodes = 98.
+        assert_eq!(opcodes.len(), 98);
     }
 
     #[test]

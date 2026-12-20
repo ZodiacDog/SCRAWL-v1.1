@@ -1,9 +1,10 @@
-//! SCRAWL v1.1 Instruction Set Architecture
+//! SCRAWL v1.5 Instruction Set Architecture
 //!
-//! 84 base opcodes in 6 domains, plus LEX_CALL (0x60) for Darmok-style idioms.
-//! Mirrors the Python `opcodes.py` implementation exactly.
+//! 84 base opcodes in 6 domains (0x00–0x5B), LEX_CALL (0x60) for Darmok-style
+//! idioms, and v1.5 scalar integer/floating-point arithmetic (0x70–0x7E).
 //!
-//! ML Innovations LLC · M. L. McKnight · Pheba, Mississippi · 2026
+//! ML Innovations Research Lab · Michael L. McKnight (ML) · Pheba, Mississippi · 2026
+//! Contributor: Korg (AI assistant, Grok Bot)
 
 /// Tensor operations (0x00–0x0E): 15 opcodes
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -129,11 +130,42 @@ pub enum IdentityOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ComposeMode {
-    Dot      = 0,
-    Hadamard = 1,
-    Outer    = 2,
-    Concat   = 3,
+    Dot       = 0,
+    Hadamard  = 1,
+    Outer     = 2,
+    Concat    = 3,
     Kronecker = 4,
+}
+
+/// Decompose methods for T_DECOMPOSE
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DecomposeMethod {
+    Svd      = 0,
+    Qr       = 1,
+    Eigen    = 2,
+    Identity = 3,
+    Lu       = 4,
+    Cholesky = 5,
+}
+
+/// Transform operations for T_TRANSFORM
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransformOp {
+    Transpose = 0,
+    Relu      = 1,
+    Sigmoid   = 2,
+    Tanh      = 3,
+    Gelu      = 4,
+    Softmax   = 5,
+    Exp       = 6,
+    Log       = 7,
+    Sqrt      = 8,
+    Abs       = 9,
+    Neg       = 10,
+    Dft       = 11,
+    Fft       = 12,
 }
 
 /// Reduce operations for T_REDUCE
@@ -164,7 +196,29 @@ pub enum LexiconOp {
     Call = 0x60,
 }
 
-/// Unified opcode that covers the 84 base instructions plus LEX_CALL (0x60).
+/// Scalar arithmetic extension (0x70–0x7E): integer & IEEE-754 f64 register math.
+/// Lives in the reserved extension range without changing any base or lexicon opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ScalarOp {
+    Add   = 0x70,
+    Sub   = 0x71,
+    Mul   = 0x72,
+    Div   = 0x73,
+    Mod   = 0x74,
+    FAdd  = 0x75,
+    FSub  = 0x76,
+    FMul  = 0x77,
+    FDiv  = 0x78,
+    FNeg  = 0x79,
+    FSqrt = 0x7A,
+    I2F   = 0x7B,
+    F2I   = 0x7C,
+    FCmp  = 0x7D,
+    FLoad = 0x7E,
+}
+
+/// Unified opcode covering the 84 base instructions, LEX_CALL (0x60), and ScalarOp (0x70–0x7E).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     Tensor(TensorOp),
@@ -174,10 +228,11 @@ pub enum Opcode {
     Consensus(ConsensusOp),
     Identity(IdentityOp),
     Lexicon(LexiconOp),
+    Scalar(ScalarOp),
 }
 
 impl Opcode {
-    /// Decode a raw byte into an Opcode. Safe match — no transmute.
+    /// Decode from wire byte
     pub fn from_byte(b: u8) -> Option<Self> {
         match b {
             0x00 => Some(Self::Tensor(TensorOp::Compose)),
@@ -265,25 +320,41 @@ impl Opcode {
             0x5A => Some(Self::Identity(IdentityOp::Chain)),
             0x5B => Some(Self::Identity(IdentityOp::Split)),
             0x60 => Some(Self::Lexicon(LexiconOp::Call)),
+            0x70 => Some(Self::Scalar(ScalarOp::Add)),
+            0x71 => Some(Self::Scalar(ScalarOp::Sub)),
+            0x72 => Some(Self::Scalar(ScalarOp::Mul)),
+            0x73 => Some(Self::Scalar(ScalarOp::Div)),
+            0x74 => Some(Self::Scalar(ScalarOp::Mod)),
+            0x75 => Some(Self::Scalar(ScalarOp::FAdd)),
+            0x76 => Some(Self::Scalar(ScalarOp::FSub)),
+            0x77 => Some(Self::Scalar(ScalarOp::FMul)),
+            0x78 => Some(Self::Scalar(ScalarOp::FDiv)),
+            0x79 => Some(Self::Scalar(ScalarOp::FNeg)),
+            0x7A => Some(Self::Scalar(ScalarOp::FSqrt)),
+            0x7B => Some(Self::Scalar(ScalarOp::I2F)),
+            0x7C => Some(Self::Scalar(ScalarOp::F2I)),
+            0x7D => Some(Self::Scalar(ScalarOp::FCmp)),
+            0x7E => Some(Self::Scalar(ScalarOp::FLoad)),
             _ => None,
         }
     }
 
-    /// Encode opcode to raw byte
-    pub fn to_byte(&self) -> u8 {
+    /// Encode to wire byte
+    pub fn to_byte(self) -> u8 {
         match self {
-            Self::Tensor(op) => *op as u8,
-            Self::Attention(op) => *op as u8,
-            Self::Execution(op) => *op as u8,
-            Self::State(op) => *op as u8,
-            Self::Consensus(op) => *op as u8,
-            Self::Identity(op) => *op as u8,
-            Self::Lexicon(op) => *op as u8,
+            Self::Tensor(op) => op as u8,
+            Self::Attention(op) => op as u8,
+            Self::Execution(op) => op as u8,
+            Self::State(op) => op as u8,
+            Self::Consensus(op) => op as u8,
+            Self::Identity(op) => op as u8,
+            Self::Lexicon(op) => op as u8,
+            Self::Scalar(op) => op as u8,
         }
     }
 
-    /// Get human-readable mnemonic
-    pub fn mnemonic(&self) -> &'static str {
+    /// Human-readable mnemonic
+    pub fn mnemonic(self) -> &'static str {
         match self {
             Self::Tensor(TensorOp::Compose) => "T_COMPOSE",
             Self::Tensor(TensorOp::Decompose) => "T_DECOMPOSE",
@@ -307,7 +378,7 @@ impl Opcode {
             Self::Attention(AttentionOp::Gather) => "A_GATHER",
             Self::Attention(AttentionOp::Cross) => "A_CROSS",
             Self::Attention(AttentionOp::SelfAttn) => "A_SELF",
-            Self::Attention(AttentionOp::MultiHead) => "A_MULTI_HEAD",
+            Self::Attention(AttentionOp::MultiHead) => "A_MULTI",
             Self::Attention(AttentionOp::Sparse) => "A_SPARSE",
             Self::Attention(AttentionOp::Linear) => "A_LINEAR",
             Self::Attention(AttentionOp::Flash) => "A_FLASH",
@@ -370,11 +441,31 @@ impl Opcode {
             Self::Identity(IdentityOp::Chain) => "I_CHAIN",
             Self::Identity(IdentityOp::Split) => "I_SPLIT",
             Self::Lexicon(LexiconOp::Call) => "LEX_CALL",
+            Self::Scalar(ScalarOp::Add) => "ADD",
+            Self::Scalar(ScalarOp::Sub) => "SUB",
+            Self::Scalar(ScalarOp::Mul) => "MUL",
+            Self::Scalar(ScalarOp::Div) => "DIV",
+            Self::Scalar(ScalarOp::Mod) => "MOD",
+            Self::Scalar(ScalarOp::FAdd) => "FADD",
+            Self::Scalar(ScalarOp::FSub) => "FSUB",
+            Self::Scalar(ScalarOp::FMul) => "FMUL",
+            Self::Scalar(ScalarOp::FDiv) => "FDIV",
+            Self::Scalar(ScalarOp::FNeg) => "FNEG",
+            Self::Scalar(ScalarOp::FSqrt) => "FSQRT",
+            Self::Scalar(ScalarOp::I2F) => "I2F",
+            Self::Scalar(ScalarOp::F2I) => "F2I",
+            Self::Scalar(ScalarOp::FCmp) => "FCMP",
+            Self::Scalar(ScalarOp::FLoad) => "FLOAD",
         }
     }
 }
 
-/// All 84 base opcodes, in numeric order. Does not include LEX_CALL (0x60).
+/// All 84 base opcodes, in numeric order. Does not include LEX_CALL (0x60) or ScalarOp (0x70–0x7E).
 pub fn all_base_opcodes() -> Vec<Opcode> {
     (0u8..=0x5B).filter_map(Opcode::from_byte).collect()
+}
+
+/// All 15 v1.5 scalar arithmetic opcodes (0x70–0x7E).
+pub fn all_scalar_opcodes() -> Vec<Opcode> {
+    (0x70u8..=0x7E).filter_map(Opcode::from_byte).collect()
 }

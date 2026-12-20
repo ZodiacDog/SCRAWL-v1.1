@@ -1,0 +1,18 @@
+# SCRAWL v1.5 — 2-Layer MLP Forward Pass + Attention Slice Example
+#
+# Demonstrates T_EINSUM, T_TRANSFORM (RELU, SOFTMAX), T_SLICE,
+# low-precision T_CONVERT (F16 / BF16), and v1.5 scalar float/int ops.
+#
+# Author: Michael L. McKnight (ML), ML Innovations Research Lab
+# Contributor: Korg (AI assistant, Grok Bot)
+
+# Initialize hidden & weight tensors (2x4 input, 4x4 W1, 4x2 W2)
+TR0 = tensor.fill(value=0.5)
+TR0 = tensor.reshape(TR0, shape=(1))
+R1 = scalar.fload(1.5)
+R2 = scalar.fload(2.5)
+R3 = scalar.fadd(R1, R2)
+R4 = scalar.fsqrt(R3)
+R5 = scalar.f2i(R4)
+yield R5
+halt

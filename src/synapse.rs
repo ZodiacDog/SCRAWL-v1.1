@@ -1,24 +1,32 @@
-//! SYNAPSE v1.0 — Binary Wire Format
+//! SYNAPSE v1.0 / v1.5 — Binary Wire Format
 //!
 //! Frame format: Magic | Version | Flags | SeqID | Payload | CRC-32C
 //! Each instruction encodes as: opcode (1 byte) + operand_count (1 byte) + operands (variable)
 //!
-//! ML Innovations LLC · M. L. McKnight · Pheba, Mississippi · 2026
+//! Operand type tags:
+//! - 0x01: Int (varint u64)
+//! - 0x02: Float (IEEE-754 f64, 8 bytes little-endian)
+//! - 0x03: List (varint len + varint elements)
+//! - 0x04: Str (varint byte len + UTF-8 bytes; v1.5 extension, backward compatible)
+//!
+//! ML Innovations Research Lab · Michael L. McKnight (ML) · Pheba, Mississippi · 2026
+//! Contributor: Korg (AI assistant, Grok Bot)
 
 use crate::opcodes::Opcode;
 
 /// Magic bytes identifying a SYNAPSE frame
 pub const SYNAPSE_MAGIC: [u8; 4] = [0x53, 0x43, 0x52, 0x57]; // "SCRW"
-pub const SYNAPSE_VERSION: u8 = 0x10; // v1.0
+pub const SYNAPSE_VERSION: u8 = 0x10; // v1.0 wire header (preserved for 100% compatibility)
 /// Frame flag: payload may contain LEX_CALL (0x60) idiom references.
 pub const SYNAPSE_FLAG_LEXICON: u8 = 0x01;
 
-/// Operand value — can be integer, float, or a list
-#[derive(Debug, Clone)]
+/// Operand value — can be integer, float, list of integers, or UTF-8 string
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     Int(i64),
     Float(f64),
     List(Vec<i64>),
+    Str(String),
 }
 
 /// A single SCRAWL instruction with opcode and operands
@@ -137,6 +145,12 @@ impl SynapseEncoder {
                             payload.extend(encode_varint(item as u64));
                         }
                     }
+                    Operand::Str(s) => {
+                        payload.push(0x04); // type tag: utf-8 string (v1.5)
+                        let bytes = s.as_bytes();
+                        payload.extend(encode_varint(bytes.len() as u64));
+                        payload.extend(bytes);
+                    }
                 }
             }
         }
@@ -203,6 +217,9 @@ impl SynapseDecoder {
         // Payload length
         let (payload_len, consumed) = decode_varint(&frame[offset..]);
         offset += consumed;
+        if offset + payload_len as usize > crc_offset {
+            return Err("Truncated payload".to_string());
+        }
         let payload = &frame[offset..offset + payload_len as usize];
 
         // Decode instructions
@@ -247,6 +264,19 @@ impl SynapseDecoder {
                             items.push(v as i64);
                         }
                         operands.push(Operand::List(items));
+                    }
+                    0x04 => { // utf-8 string (v1.5)
+                        let (len, c) = decode_varint(&payload[pos..]);
+                        pos += c;
+                        let len = len as usize;
+                        if pos + len > payload.len() {
+                            return Err("Truncated string operand".to_string());
+                        }
+                        let s = std::str::from_utf8(&payload[pos..pos + len])
+                            .map_err(|e| format!("Invalid UTF-8 string operand: {}", e))?
+                            .to_string();
+                        pos += len;
+                        operands.push(Operand::Str(s));
                     }
                     _ => return Err(format!("Unknown operand type: 0x{:02X}", type_tag)),
                 }
@@ -297,6 +327,10 @@ mod tests {
                 vec![Operand::Int(0), Operand::Int(0), Operand::Int(1)],
             ),
             Instruction::new(
+                Opcode::Tensor(TensorOp::Einsum),
+                vec![Operand::Int(2), Operand::Str("ij,jk->ik".into()), Operand::Int(0), Operand::Int(1)],
+            ),
+            Instruction::new(
                 Opcode::Execution(ExecutionOp::Halt),
                 vec![],
             ),
@@ -310,6 +344,8 @@ mod tests {
 
         assert_eq!(decoded.len(), instructions.len());
         assert_eq!(decoded[0].opcode, instructions[0].opcode);
-        assert_eq!(decoded[2].opcode, Opcode::Execution(ExecutionOp::Halt));
+        assert_eq!(decoded[2].opcode, Opcode::Tensor(TensorOp::Einsum));
+        assert_eq!(decoded[2].operands[1], Operand::Str("ij,jk->ik".into()));
+        assert_eq!(decoded[3].opcode, Opcode::Execution(ExecutionOp::Halt));
     }
 }

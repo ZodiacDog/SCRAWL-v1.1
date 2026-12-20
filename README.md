@@ -1,17 +1,18 @@
-# SCRAWL v1.4
+# SCRAWL v1.5
 
 **Structured Compressed Runtime for Agent-to-Agent Workload Language**
 
 ```
-Rust implementation · 84-opcode ISA + LEX_CALL idioms · ROSETTA compiler · zero runtime dependencies
+Rust implementation · 84 base opcodes + LEX_CALL idioms + 15 scalar ops · ML tensor engine · ROSETTA v1.5 · zero required runtime dependencies
 ```
 
 SCRAWL is a binary instruction set and runtime for AI agent communication. Where existing protocols treat agent messages as text to be parsed, SCRAWL treats them as programs to be executed — 84 opcodes across six domains, transmitted in a compact binary wire format, with delta compression derived from the ML Identity equation. One agent compiles intent into SCRAWL instructions; the receiving agent executes them directly on a register-based VM.
 
-This repository is the **Rust implementation**, including the **ROSETTA v1.4 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
+This repository is the **Rust implementation**, including the **ROSETTA v1.5 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
 
-**Creator:** M. L. McKnight / ML Innovations Research Lab  
-**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3/v1.4 ROSETTA compiler
+**Creator:** Michael L. McKnight (ML) / ML Innovations Research Lab  
+**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3/v1.4 ROSETTA compiler; v1.5 ML tensor, dtype, scalar, and SIMD/BLAS backend upgrades  
+**Contact:** `ml.innovations.research.lab@gmail.com`
 
 ## Quick Start
 
@@ -64,6 +65,29 @@ Save those four lines as `heartbeat.rosetta`, then:
 cargo run --bin rosetta -- list heartbeat.rosetta     # text | mnemonic | SYNAPSE bytes
 cargo run --bin rosetta -- run heartbeat.rosetta      # yielded: [1]
 ```
+
+## What's New in v1.5.0 (ML & Numerical Upgrades)
+
+SCRAWL v1.5.0 maintains **100% backward compatibility** with all v1.4.0 `.rosetta`/`.scrawl` programs and SYNAPSE binary frames while adding full ML tensor execution, low-precision dtypes, scalar arithmetic, and an accelerated CPU math backend:
+
+- **Completed Tensor Opcodes (`src/tensor_ops.rs`):**
+  - `T_SLICE` (`0x04`): multi-dimensional slicing with negative indices, optional per-axis `steps=(...)`, bounds checking, and dtype preservation.
+  - `T_EINSUM` (`0x0E`): full Einstein summation parser and evaluator (`ij,jk->ik`, `bij,bjk->bik`, `i,j->ij`, `ii->`, `ij->ji`, `ij,ij->`, `ij,j->i`, implicit output) backed by SYNAPSE string operand tag `0x04`, with GEMM fast paths for 2-D and 3-D batched contractions.
+  - `T_DECOMPOSE` (`0x01`): partial-pivoted `LU` (`A = P @ L @ U`), Householder `QR`, one-sided Jacobi `SVD`, `CHOLESKY` (SPD-checked), `EIGEN` (symmetric Jacobi + general Wilkinson-shifted QR), and `IDENTITY`.
+  - `T_TRANSFORM` (`0x02`): `TRANSPOSE`, `RELU`, `SIGMOID`, `TANH`, `GELU`, `SOFTMAX`, `EXP`, `LOG`, `SQRT`, `ABS`, `NEG`, 1-D `DFT` (magnitude), and `FFT` (complex `[re, im]`, radix-2 Cooley-Tukey for power-of-2 lengths).
+- **Low-Precision ML DTypes (`src/registers.rs`):** bit-exact IEEE-754 binary16 (`F16`), bfloat16 (`BF16`), symmetric quantized `I8` (per-tensor scale + clamping), plus `F32`, `F64`, `I64`, wired through `T_CONVERT` with real packed storage and `byte_size()`.
+- **Scalar Arithmetic Extension (`0x70–0x7E`):** `ADD`, `SUB`, `MUL`, `DIV`, `MOD` (signed/unsigned with div-by-zero trap) and IEEE-754 `f64` register ops `FADD`, `FSUB`, `FMUL`, `FDIV`, `FNEG`, `FSQRT`, `I2F`, `F2I`, `FCMP`, `FLOAD`.
+- **Selectable CPU Math Backend (`src/backend.rs`):** `Naive`, `BlockedSimd` (default; pure-Rust 64×64×64 cache-blocked GEMM with runtime-dispatched AVX2+FMA 4×4 microkernel, zero external dependencies), and optional `Blas` (`--features blas`, linking system `libblas` `cblas_dgemm`). Select via `SCRAWL_BACKEND` or `rosetta run --backend <naive|blocked|blas>`; inspect via `rosetta backend`. **CPU-only:** GPU dispatch is not enabled in this build.
+
+### Measured GEMM Benchmarks (`T_EINSUM("ij,jk->ik")`, release build, Intel Xeon CPU, AVX2+FMA)
+
+Run locally via `cargo run --release --features blas --example bench_gemm`:
+
+| Matrix Size | `naive` | `blocked-simd` (AVX2+FMA, zero deps) | `blas` (system Netlib `libblas.so.3`) |
+|---|---:|---:|---:|
+| 128×128 | 2.244 ms (1.87 GFLOP/s) | **0.236 ms (17.76 GFLOP/s)** | 1.170 ms (3.59 GFLOP/s) |
+| 256×256 | 18.615 ms (1.80 GFLOP/s) | **1.914 ms (17.53 GFLOP/s)** | 9.783 ms (3.43 GFLOP/s) |
+| 512×512 | 260.557 ms (1.03 GFLOP/s) | **13.412 ms (20.01 GFLOP/s)** | 63.526 ms (4.23 GFLOP/s) |
 
 ## ROSETTA: compile and decompile
 

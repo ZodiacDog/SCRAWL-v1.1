@@ -177,7 +177,7 @@ fn param_int(params: &[Operand], idx: usize, default: i64) -> i64 {
         Some(Operand::Int(v)) => *v,
         Some(Operand::Float(v)) => *v as i64,
         Some(Operand::List(v)) => v.first().copied().unwrap_or(default),
-        None => default,
+        Some(Operand::Str(_)) | None => default,
     }
 }
 

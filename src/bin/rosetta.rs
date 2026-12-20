@@ -4,21 +4,23 @@
 //! rosetta compile <file.rosetta> [-o <out.synapse>]   SYNAPSE frame (hex to stdout, or binary to a file)
 //! rosetta decompile <file.synapse | -x <hex>>         canonical ROSETTA text
 //! rosetta list <file.rosetta>                         each instruction: text | mnemonic | bytes
-//! rosetta run <file.rosetta>                          compile and execute on the SCRAWL VM
+//! rosetta run [--backend <naive|blocked|blas>] <file.rosetta>  compile and execute on the SCRAWL VM
 //! rosetta check <file.rosetta>                        compile only; exit 0 if it compiles
+//! rosetta backend                                     show active math backend and CPU SIMD capabilities
 //! rosetta --version                                   crate and ROSETTA language versions
 //! ```
 //!
 //! Errors and notes go to stderr as `<file>: line <N>: ...`, so other tools
 //! (for example Code Cleaner) can read them.
 //!
-//! SCRAWL created by M. L. McKnight / ML Innovations Research Lab.
+//! SCRAWL created by Michael L. McKnight (ML) / ML Innovations Research Lab.
 //! Contributor: Korg (AI assistant, Grok Bot).
 
 use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+use scrawl::backend::{backend_info, MathBackend};
 use scrawl::rosetta;
 use scrawl::vm::ScrawlVM;
 
@@ -26,8 +28,9 @@ const USAGE: &str = "usage:
   rosetta compile <file.rosetta> [-o <out.synapse>]
   rosetta decompile <file.synapse | -x <hex>>
   rosetta list <file.rosetta>
-  rosetta run <file.rosetta>
+  rosetta run [--backend <naive|blocked|blas>] <file.rosetta>
   rosetta check <file.rosetta>
+  rosetta backend
   rosetta --version";
 
 fn read_source(path: &str) -> Result<rosetta::Program, String> {
@@ -103,6 +106,10 @@ fn main_inner(args: &[String]) -> Result<(), String> {
                 rosetta::encode(&program.instructions).len()
             );
         }
+        ("backend", None) => {
+            let active = MathBackend::from_env().unwrap_or_else(MathBackend::default_best);
+            println!("{}", backend_info(active));
+        }
         ("--version" | "-V" | "version", None) => {
             println!(
                 "rosetta {} (ROSETTA {})",
@@ -110,9 +117,21 @@ fn main_inner(args: &[String]) -> Result<(), String> {
                 rosetta::ROSETTA_VERSION
             );
         }
-        ("run", Some(path)) => {
+        ("run", Some(_)) => {
+            let (backend_opt, path) = match (args.get(1).map(String::as_str), args.get(2).map(String::as_str), args.get(3).map(String::as_str)) {
+                (Some("--backend"), Some(b), Some(p)) => {
+                    let parsed = MathBackend::from_name(b)
+                        .ok_or_else(|| format!("unknown backend '{}' (expected naive, blocked, or blas)", b))?;
+                    (Some(parsed), p)
+                }
+                (Some(p), None, None) => (None, p),
+                _ => return Err(USAGE.into()),
+            };
             let program = read_source(path)?;
             let mut vm = ScrawlVM::new();
+            if let Some(b) = backend_opt {
+                vm.backend = b;
+            }
             let result = vm.execute(&program.instructions);
             println!("success: {}", result.success);
             println!("halted: {}", result.halted);

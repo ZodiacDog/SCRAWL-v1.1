@@ -11,11 +11,13 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crate::backend::{gemm_f64, MathBackend};
 use crate::identity::{IdentityBaseline, ml_algebraic_verify};
 use crate::idioms;
 use crate::opcodes::*;
-use crate::registers::{RegisterFile, Tensor};
+use crate::registers::{DType, RegisterFile, Tensor};
 use crate::synapse::{Instruction, Operand};
+use crate::tensor_ops::{tensor_decompose, tensor_einsum, tensor_slice, tensor_transform};
 
 // ═══════════════════════════════════════════════════════════════
 // TRACE EVENT SYSTEM (v1.1)
@@ -98,7 +100,7 @@ fn op_int(operands: &[Operand], idx: usize) -> Option<i64> {
         Some(Operand::Int(v)) => Some(*v),
         Some(Operand::Float(v)) => Some(*v as i64),
         Some(Operand::List(v)) => Some(v.first().copied().unwrap_or(0)),
-        None => None,
+        Some(Operand::Str(_)) | None => None,
     }
 }
 
@@ -107,7 +109,7 @@ fn op_float(operands: &[Operand], idx: usize) -> Option<f64> {
         Some(Operand::Float(v)) => Some(*v),
         Some(Operand::Int(v)) => Some(*v as f64),
         Some(Operand::List(_)) => Some(0.0),
-        None => None,
+        Some(Operand::Str(_)) | None => None,
     }
 }
 
@@ -116,7 +118,14 @@ fn op_list(operands: &[Operand], idx: usize) -> Option<Vec<i64>> {
         Some(Operand::List(v)) => Some(v.clone()),
         Some(Operand::Int(v)) => Some(vec![*v]),
         Some(Operand::Float(v)) => Some(vec![*v as i64]),
-        None => None,
+        Some(Operand::Str(_)) | None => None,
+    }
+}
+
+fn op_str(operands: &[Operand], idx: usize) -> Option<&str> {
+    match operands.get(idx) {
+        Some(Operand::Str(s)) => Some(s.as_str()),
+        _ => None,
     }
 }
 
@@ -129,6 +138,7 @@ pub struct ScrawlVM {
     pub agent_id: u32,
     pub max_instructions: u64,
     pub instruction_timeout_secs: f64,
+    pub backend: MathBackend,
     trace_events: Vec<TraceEvent>,
     trace_hooks: Vec<Box<dyn Fn(&TraceEvent)>>,
     call_stack: Vec<usize>,
@@ -154,10 +164,16 @@ impl ScrawlVM {
             agent_id: 0,
             max_instructions: 1_000_000,
             instruction_timeout_secs: 5.0,
+            backend: MathBackend::from_env().unwrap_or_else(MathBackend::default_best),
             trace_events: Vec::new(),
             trace_hooks: Vec::new(),
             call_stack: Vec::new(),
         }
+    }
+
+    pub fn with_backend(mut self, backend: MathBackend) -> Self {
+        self.backend = backend;
+        self
     }
 
     pub fn add_trace_hook<F: Fn(&TraceEvent) + 'static>(&mut self, hook: F) {
@@ -568,7 +584,21 @@ impl ScrawlVM {
                     match (ta, tb) {
                         (Some(ta), Some(tb)) => {
                             let out = match mode {
-                                0 => ta.dot(&tb),
+                                0 => {
+                                    if ta.ndim() == 2 && tb.ndim() == 2 {
+                                        let (m, k1) = (ta.shape[0], ta.shape[1]);
+                                        let (k2, n) = (tb.shape[0], tb.shape[1]);
+                                        if k1 != k2 {
+                                            Err(format!("Matmul: {:?} x {:?} incompatible", ta.shape, tb.shape))
+                                        } else {
+                                            let mut buf = vec![0.0; m * n];
+                                            gemm_f64(self.backend, m, n, k1, &ta.data, &tb.data, &mut buf);
+                                            Tensor::new(buf, vec![m, n])
+                                        }
+                                    } else {
+                                        ta.dot(&tb)
+                                    }
+                                }
                                 1 => ta.hadamard(&tb),
                                 _ => Err(format!("T_COMPOSE: unsupported mode {}", mode)),
                             };
@@ -597,10 +627,307 @@ impl ScrawlVM {
             Opcode::Tensor(TensorOp::Convert) => {
                 if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
                     if let Some(t) = self.registers.get_treg(src as u8).cloned() {
-                        self.registers.set_treg(dst as u8, t);
+                        if let Some(dt_code) = op_int(ops, 2) {
+                            match DType::from_u8(dt_code as u8) {
+                                Some(dtype) => self.registers.set_treg(dst as u8, t.convert_dtype(dtype)),
+                                None => self.trap(result, format!("T_CONVERT: unknown dtype code {}", dt_code)),
+                            }
+                        } else {
+                            self.registers.set_treg(dst as u8, t);
+                        }
+                    } else {
+                        self.trap(result, format!("T_CONVERT: missing source tensor TR{}", src));
                     }
                 } else {
-                    self.trap(result, "T_CONVERT requires (dst_treg, src_treg)".into());
+                    self.trap(result, "T_CONVERT requires (dst_treg, src_treg[, dtype])".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Slice) => {
+                if let (Some(dst), Some(src), Some(ranges)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_list(ops, 2))
+                {
+                    let steps = op_list(ops, 3);
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match tensor_slice(&t, &ranges, steps.as_deref()) {
+                            Ok(sliced) => self.registers.set_treg(dst as u8, sliced),
+                            Err(e) => self.trap(result, e),
+                        }
+                    } else {
+                        self.trap(result, format!("T_SLICE: missing source tensor TR{}", src));
+                    }
+                } else {
+                    self.trap(result, "T_SLICE requires (dst_treg, src_treg, ranges[, steps])".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Einsum) => {
+                if let (Some(dst), Some(expr)) = (op_int(ops, 0), op_str(ops, 1)) {
+                    let mut in_tensors = Vec::new();
+                    let mut missing = None;
+                    for i in 2..ops.len() {
+                        if let Some(idx) = op_int(ops, i) {
+                            if let Some(t) = self.registers.get_treg(idx as u8) {
+                                in_tensors.push(t.clone());
+                            } else {
+                                missing = Some(idx);
+                                break;
+                            }
+                        } else {
+                            self.trap(result, "T_EINSUM: tensor operand must be a TR index".into());
+                            return false;
+                        }
+                    }
+                    if let Some(m) = missing {
+                        self.trap(result, format!("T_EINSUM: missing source tensor TR{}", m));
+                    } else if in_tensors.is_empty() {
+                        self.trap(result, "T_EINSUM requires at least one source tensor".into());
+                    } else {
+                        let refs: Vec<&Tensor> = in_tensors.iter().collect();
+                        match tensor_einsum(expr, &refs, self.backend) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "T_EINSUM requires (dst_treg, expr_str, src_a[, src_b...])".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Decompose) => {
+                if let (Some(dst), Some(src), Some(method_code)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let method = match method_code {
+                        0 => Some(DecomposeMethod::Svd),
+                        1 => Some(DecomposeMethod::Qr),
+                        2 => Some(DecomposeMethod::Eigen),
+                        3 => Some(DecomposeMethod::Identity),
+                        4 => Some(DecomposeMethod::Lu),
+                        5 => Some(DecomposeMethod::Cholesky),
+                        _ => None,
+                    };
+                    match (method, self.registers.get_treg(src as u8).cloned()) {
+                        (Some(m), Some(t)) => match tensor_decompose(&t, m) {
+                            Ok(factors) => {
+                                let base = dst as usize;
+                                if dst < 0 || base + factors.len() > 64 {
+                                    self.trap(
+                                        result,
+                                        format!(
+                                            "T_DECOMPOSE: {} output factors starting at TR{} exceed TR63",
+                                            factors.len(),
+                                            dst
+                                        ),
+                                    );
+                                } else {
+                                    for (i, f) in factors.into_iter().enumerate() {
+                                        self.registers.set_treg((base + i) as u8, f);
+                                    }
+                                }
+                            }
+                            Err(e) => self.trap(result, e),
+                        },
+                        (None, _) => self.trap(result, format!("T_DECOMPOSE: unknown method {}", method_code)),
+                        (_, None) => self.trap(result, format!("T_DECOMPOSE: missing source tensor TR{}", src)),
+                    }
+                } else {
+                    self.trap(result, "T_DECOMPOSE requires (dst_treg, src_treg, method)".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Transform) => {
+                if let (Some(dst), Some(src), Some(op_code)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let op = match op_code {
+                        0 => Some(TransformOp::Transpose),
+                        1 => Some(TransformOp::Relu),
+                        2 => Some(TransformOp::Sigmoid),
+                        3 => Some(TransformOp::Tanh),
+                        4 => Some(TransformOp::Gelu),
+                        5 => Some(TransformOp::Softmax),
+                        6 => Some(TransformOp::Exp),
+                        7 => Some(TransformOp::Log),
+                        8 => Some(TransformOp::Sqrt),
+                        9 => Some(TransformOp::Abs),
+                        10 => Some(TransformOp::Neg),
+                        11 => Some(TransformOp::Dft),
+                        12 => Some(TransformOp::Fft),
+                        _ => None,
+                    };
+                    match (op, self.registers.get_treg(src as u8).cloned()) {
+                        (Some(top), Some(t)) => match tensor_transform(&t, top) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        },
+                        (None, _) => self.trap(result, format!("T_TRANSFORM: unknown op {}", op_code)),
+                        (_, None) => self.trap(result, format!("T_TRANSFORM: missing source tensor TR{}", src)),
+                    }
+                } else {
+                    self.trap(result, "T_TRANSFORM requires (dst_treg, src_treg, op)".into());
+                }
+            }
+
+            // ── Scalar Arithmetic (v1.5 extension: 0x70–0x7E) ──
+            Opcode::Scalar(ScalarOp::Add) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let va = self.registers.get_reg(a as u8);
+                    let vb = self.registers.get_reg(b as u8);
+                    let (res, ovf) = (va as i64).overflowing_add(vb as i64);
+                    self.registers.overflow_flag = ovf;
+                    self.registers.set_reg(dst as u8, res as u64);
+                } else {
+                    self.trap(result, "ADD requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::Sub) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let va = self.registers.get_reg(a as u8);
+                    let vb = self.registers.get_reg(b as u8);
+                    let (res, ovf) = (va as i64).overflowing_sub(vb as i64);
+                    self.registers.overflow_flag = ovf;
+                    self.registers.set_reg(dst as u8, res as u64);
+                } else {
+                    self.trap(result, "SUB requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::Mul) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let va = self.registers.get_reg(a as u8);
+                    let vb = self.registers.get_reg(b as u8);
+                    let (res, ovf) = (va as i64).overflowing_mul(vb as i64);
+                    self.registers.overflow_flag = ovf;
+                    self.registers.set_reg(dst as u8, res as u64);
+                } else {
+                    self.trap(result, "MUL requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::Div) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let unsigned = op_int(ops, 3).unwrap_or(0) != 0;
+                    let va = self.registers.get_reg(a as u8);
+                    let vb = self.registers.get_reg(b as u8);
+                    if vb == 0 {
+                        self.trap(result, "DIV: division by zero".into());
+                    } else if unsigned {
+                        self.registers.overflow_flag = false;
+                        self.registers.set_reg(dst as u8, va / vb);
+                    } else {
+                        let (res, ovf) = (va as i64).overflowing_div(vb as i64);
+                        self.registers.overflow_flag = ovf;
+                        self.registers.set_reg(dst as u8, res as u64);
+                    }
+                } else {
+                    self.trap(result, "DIV requires (dst, a, b[, unsigned])".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::Mod) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let unsigned = op_int(ops, 3).unwrap_or(0) != 0;
+                    let va = self.registers.get_reg(a as u8);
+                    let vb = self.registers.get_reg(b as u8);
+                    if vb == 0 {
+                        self.trap(result, "MOD: division by zero".into());
+                    } else if unsigned {
+                        self.registers.overflow_flag = false;
+                        self.registers.set_reg(dst as u8, va % vb);
+                    } else {
+                        let (res, ovf) = (va as i64).overflowing_rem(vb as i64);
+                        self.registers.overflow_flag = ovf;
+                        self.registers.set_reg(dst as u8, res as u64);
+                    }
+                } else {
+                    self.trap(result, "MOD requires (dst, a, b[, unsigned])".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FAdd) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let res = self.registers.get_freg(a as u8) + self.registers.get_freg(b as u8);
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FADD requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FSub) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let res = self.registers.get_freg(a as u8) - self.registers.get_freg(b as u8);
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FSUB requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FMul) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let res = self.registers.get_freg(a as u8) * self.registers.get_freg(b as u8);
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FMUL requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FDiv) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let res = self.registers.get_freg(a as u8) / self.registers.get_freg(b as u8);
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FDIV requires (dst, a, b)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FNeg) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let res = -self.registers.get_freg(src as u8);
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FNEG requires (dst, src)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FSqrt) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let res = self.registers.get_freg(src as u8).sqrt();
+                    self.registers.set_freg(dst as u8, res);
+                } else {
+                    self.trap(result, "FSQRT requires (dst, src)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::I2F) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let v = self.registers.get_reg(src as u8) as i64 as f64;
+                    self.registers.set_freg(dst as u8, v);
+                } else {
+                    self.trap(result, "I2F requires (dst, src)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::F2I) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let v = self.registers.get_freg(src as u8) as i64 as u64;
+                    self.registers.set_reg(dst as u8, v);
+                } else {
+                    self.trap(result, "F2I requires (dst, src)".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FCmp) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    let fa = self.registers.get_freg(a as u8);
+                    let fb = self.registers.get_freg(b as u8);
+                    let op = op_int(ops, 3).unwrap_or(0);
+                    let cond = match op {
+                        0 => fa == fb,
+                        1 => fa != fb,
+                        2 => fa < fb,
+                        3 => fa <= fb,
+                        4 => fa > fb,
+                        5 => fa >= fb,
+                        _ => {
+                            self.trap(result, format!("FCMP: unknown compare op {}", op));
+                            return false;
+                        }
+                    };
+                    self.registers.set_reg(dst as u8, if cond { 1 } else { 0 });
+                } else {
+                    self.trap(result, "FCMP requires (dst, a, b[, op])".into());
+                }
+            }
+            Opcode::Scalar(ScalarOp::FLoad) => {
+                if let (Some(dst), Some(val)) = (op_int(ops, 0), op_float(ops, 1)) {
+                    self.registers.set_freg(dst as u8, val);
+                } else {
+                    self.trap(result, "FLOAD requires (dst, float_value)".into());
                 }
             }
             Opcode::Tensor(TensorOp::Reduce) => {
@@ -774,7 +1101,9 @@ impl ScrawlVM {
             }
             let k_t = Tensor::new(k_t_data, vec![d, m]).unwrap();
 
-            let scores = q.dot(&k_t).unwrap().scale(scale);
+            let mut scores_buf = vec![0.0; q.shape[0] * k_t.shape[1]];
+            gemm_f64(self.backend, q.shape[0], k_t.shape[1], q.shape[1], &q.data, &k_t.data, &mut scores_buf);
+            let scores = Tensor::new(scores_buf, vec![q.shape[0], k_t.shape[1]]).unwrap().scale(scale);
 
             let (rows, cols) = (scores.shape[0], scores.shape[1]);
             let mut sm_data = scores.data.clone();
@@ -790,7 +1119,9 @@ impl ScrawlVM {
             }
             let attn_weights = Tensor::new(sm_data, vec![rows, cols]).unwrap();
 
-            if let Ok(out) = attn_weights.dot(&v) {
+            let mut out_buf = vec![0.0; attn_weights.shape[0] * v.shape[1]];
+            gemm_f64(self.backend, attn_weights.shape[0], v.shape[1], attn_weights.shape[1], &attn_weights.data, &v.data, &mut out_buf);
+            if let Ok(out) = Tensor::new(out_buf, vec![attn_weights.shape[0], v.shape[1]]) {
                 self.registers.set_treg(dst_idx, out);
             }
         }
@@ -842,6 +1173,10 @@ pub fn implemented_opcodes() -> Vec<Opcode> {
         Tensor(TensorOp::Compare),
         Tensor(TensorOp::Convert),
         Tensor(TensorOp::Reduce),
+        Tensor(TensorOp::Slice),
+        Tensor(TensorOp::Einsum),
+        Tensor(TensorOp::Decompose),
+        Tensor(TensorOp::Transform),
         Attention(AttentionOp::Route),
         Attention(AttentionOp::SelfAttn),
         State(StateOp::Sync),
@@ -854,6 +1189,21 @@ pub fn implemented_opcodes() -> Vec<Opcode> {
         State(StateOp::Cas),
         State(StateOp::Evict),
         Lexicon(LexiconOp::Call),
+        Scalar(ScalarOp::Add),
+        Scalar(ScalarOp::Sub),
+        Scalar(ScalarOp::Mul),
+        Scalar(ScalarOp::Div),
+        Scalar(ScalarOp::Mod),
+        Scalar(ScalarOp::FAdd),
+        Scalar(ScalarOp::FSub),
+        Scalar(ScalarOp::FMul),
+        Scalar(ScalarOp::FDiv),
+        Scalar(ScalarOp::FNeg),
+        Scalar(ScalarOp::FSqrt),
+        Scalar(ScalarOp::I2F),
+        Scalar(ScalarOp::F2I),
+        Scalar(ScalarOp::FCmp),
+        Scalar(ScalarOp::FLoad),
     ]
 }
 
@@ -1042,7 +1392,7 @@ mod tests {
         assert_eq!(base.len(), 84);
         let impld: Vec<_> = implemented_opcodes()
             .into_iter()
-            .filter(|o| !matches!(o, Opcode::Lexicon(_)))
+            .filter(|o| !matches!(o, Opcode::Lexicon(_) | Opcode::Scalar(_)))
             .collect();
         let unimpl = unimplemented_opcodes();
         assert_eq!(impld.len() + unimpl.len(), 84);

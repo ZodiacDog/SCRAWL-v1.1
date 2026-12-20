@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.5.0] — 2026-12-20
+
+Created by Michael L. McKnight (ML) / ML Innovations Research Lab (`ml.innovations.research.lab@gmail.com`). v1.5.0 ML tensor, dtype, scalar arithmetic, and SIMD/BLAS backend upgrades by Korg (AI assistant, Grok Bot), contributor.
+
+### Added
+
+- **Completed 4 previously unimplemented tensor opcodes (`src/tensor_ops.rs`):**
+  - `T_SLICE` (`0x04`): multi-dimensional slicing with negative indices, optional `steps=(...)`, bounds checking, and dtype preservation.
+  - `T_EINSUM` (`0x0E`): general Einstein summation parser & evaluator with GEMM fast paths for 2-D and 3-D batched contractions.
+  - `T_DECOMPOSE` (`0x01`): `LU` (partial-pivoted, `A = P @ L @ U`), `QR` (Householder), `SVD` (one-sided Jacobi), `CHOLESKY` (SPD), `EIGEN` (symmetric Jacobi + general shifted QR), and `IDENTITY`.
+  - `T_TRANSFORM` (`0x02`): `TRANSPOSE`, `RELU`, `SIGMOID`, `TANH`, `GELU`, `SOFTMAX`, `EXP`, `LOG`, `SQRT`, `ABS`, `NEG`, 1-D `DFT` (magnitude), and `FFT` (complex `[re, im]`, radix-2 Cooley-Tukey for power-of-2 lengths).
+- **SYNAPSE string operand tag (`0x04`):** UTF-8 length-prefixed string operands for `T_EINSUM` expressions, 100% backward compatible with existing v1.0–v1.4 frames.
+- **Low-precision ML dtypes (`src/registers.rs`):** bit-exact IEEE-754 `f16`, `bf16`, symmetric quantized `int8`, plus `i64` (`DType::BFloat16 = 8`, `DType::Int64 = 9`) with real packed storage and `T_CONVERT` support (`dtype=F16|BF16|I8|...`).
+- **Scalar arithmetic extension (`0x70–0x7E`):** `ADD`, `SUB`, `MUL`, `DIV`, `MOD` (signed/unsigned with div-by-zero trap) and IEEE-754 `f64` ops `FADD`, `FSUB`, `FMUL`, `FDIV`, `FNEG`, `FSQRT`, `I2F`, `F2I`, `FCMP`, `FLOAD`.
+- **Selectable CPU math backend (`src/backend.rs`):** `Naive`, `BlockedSimd` (pure-Rust 64×64×64 cache-blocked GEMM with runtime-dispatched AVX2+FMA 4×4 microkernel, default, zero deps), and optional `--features blas` linking system `cblas_dgemm`. Added `rosetta backend` and `rosetta run --backend <naive|blocked|blas>`.
+- **Examples & tests:** `self/programs/mlp_forward.rosetta`, `self/programs/scalar_ml.rosetta`, `examples/bench_gemm.rs`, and `tests/ml_v15.rs` (103 total tests passing under both default and `--features blas` builds).
+
+### Backward Compatibility
+
+- All 84 base opcodes (`0x00–0x5B`), `LEX_CALL` (`0x60`), and SYNAPSE tags `0x01–0x03` are unchanged.
+- Verified 100% parity and byte-identical SYNAPSE round-trips on VecMatrix (13 SCRAWL programs, 38 test cases) and Thermal-Management-Wafers (9 SCRAWL programs, 28 test cases).
+
 ## [1.4.0] — 2026-12-04
 
 Created by M. L. McKnight / ML Innovations Research Lab. Labels and release binaries by Korg (AI assistant, Grok Bot), contributor.

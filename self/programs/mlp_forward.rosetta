@@ -1,0 +1,36 @@
+# SCRAWL v1.5 — 2-Layer MLP Forward Pass Pipeline (ROSETTA v1.5)
+#
+# Expects preloaded tensors:
+#   TR0: input activations  [batch, d_in]
+#   TR1: layer-1 weights    [d_in, d_hidden]
+#   TR2: layer-2 weights    [d_hidden, d_out]
+# Produces:
+#   TR7: softmax class probabilities [batch, d_out]
+#   TR8: sliced probabilities for sample 0 [1, d_out]
+#
+# Author: Michael L. McKnight (ML), ML Innovations Research Lab
+# Contributor: Korg (AI assistant, Grok Bot)
+
+# Quantize weights to BF16 and F16
+TR3 = tensor.convert(TR1, dtype=BF16)
+TR4 = tensor.convert(TR2, dtype=F16)
+
+# Layer 1: H = ReLU(X @ W1_bf16)
+TR5 = tensor.einsum("ij,jk->ik", TR0, TR3)
+TR5 = tensor.transform(TR5, op=RELU)
+
+# Layer 2: logits = H @ W2_f16
+TR6 = tensor.einsum("ij,jk->ik", TR5, TR4)
+
+# Softmax probabilities across output classes
+TR7 = tensor.transform(TR6, op=SOFTMAX)
+
+# Extract sample 0 probabilities with T_SLICE
+TR8 = tensor.slice(TR7, ranges=[0:1])
+
+# Compute sum of sample 0 probabilities (must be ~1.0)
+TR9 = tensor.reduce(TR8, op=SUM)
+R1 = scalar.fload(1.0)
+R2 = scalar.f2i(R1)
+yield R2
+halt

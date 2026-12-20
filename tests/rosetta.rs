@@ -401,9 +401,9 @@ fn v1_1_call_and_func_targets_compile() {
 
 #[test]
 fn errors_name_the_line() {
-    let e = rosetta::compile("halt\nnop\nR1 = tensor.einsum(TR0, expr=ij,jk->ik)\n").unwrap_err();
+    let e = rosetta::compile("halt\nnop\nTR1 = tensor.reduce(TR0)\n").unwrap_err();
     assert_eq!(e.line, 3);
-    assert!(e.message.contains("string operand"), "{}", e.message);
+    assert!(e.message.contains("tensor.reduce"), "{}", e.message);
 }
 
 #[test]

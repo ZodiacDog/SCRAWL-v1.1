@@ -350,3 +350,12 @@ Not in the table: `LEX_CALL` (`0x60`), written `lex.call(...)` (above). The VM r
 - v1.4 labels: the countdown example (yields 3, 2, 1, 0), label and number forms giving identical
   bytes, macros moving labels, call labels, generated labels in the decompiler, undefined /
   duplicate / reserved names, and unused-label notes.
+
+## v1.5 ML & Scalar Forms (ROSETTA 1.5)
+
+- `TR2 = tensor.einsum("ij,jk->ik", TR0, TR1)` (1-, 2-, or 3-tensor Einstein summation; uses SYNAPSE string operand tag `0x04`).
+- `TR1 = tensor.slice(TR0, ranges=[0:4, 0:6], steps=(2, 2))` (optional `steps` per axis; negative indices supported).
+- `TR1 = tensor.decompose(TR0, method=LU)` (`SVD`, `QR`, `EIGEN`, `IDENTITY`, `LU`, `CHOLESKY`; factors stored consecutively in `TR[dst], TR[dst+1], ...`).
+- `TR1 = tensor.transform(TR0, op=RELU)` (`TRANSPOSE`, `RELU`, `SIGMOID`, `TANH`, `GELU`, `SOFTMAX`, `EXP`, `LOG`, `SQRT`, `ABS`, `NEG`, `DFT`, `FFT`).
+- `TR1 = tensor.convert(TR0, dtype=F16)` (`F32`, `F16`, `I32`, `I16`, `I8`, `U8`, `BOOL`, `F64`, `BF16`, `I64`, or integer code).
+- Scalar extension (`0x70–0x7E`): `scalar.add`, `scalar.sub`, `scalar.mul`, `scalar.div`, `scalar.mod`, `scalar.fadd`, `scalar.fsub`, `scalar.fmul`, `scalar.fdiv`, `scalar.fneg`, `scalar.fsqrt`, `scalar.i2f`, `scalar.f2i`, `scalar.fcmp(..., op=LT)`, `scalar.fload(1.5)`.
