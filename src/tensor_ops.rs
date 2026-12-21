@@ -997,7 +997,7 @@ fn transform_spectral(src: &Tensor, complex_pairs: bool) -> Result<Tensor, Strin
 fn dft_direct(x: &[f64]) -> Vec<(f64, f64)> {
     let n = x.len();
     let mut out = vec![(0.0, 0.0); n];
-    for k in 0..n {
+    for (k, slot) in out.iter_mut().enumerate() {
         let mut re = 0.0;
         let mut im = 0.0;
         for (j, &xj) in x.iter().enumerate() {
@@ -1005,7 +1005,7 @@ fn dft_direct(x: &[f64]) -> Vec<(f64, f64)> {
             re += xj * angle.cos();
             im += xj * angle.sin();
         }
-        out[k] = (re, im);
+        *slot = (re, im);
     }
     out
 }

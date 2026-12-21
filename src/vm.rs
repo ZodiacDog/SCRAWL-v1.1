@@ -129,6 +129,9 @@ fn op_str(operands: &[Operand], idx: usize) -> Option<&str> {
     }
 }
 
+/// A callback invoked for each trace event recorded by the VM.
+type TraceHook = Box<dyn Fn(&TraceEvent)>;
+
 pub struct ScrawlVM {
     pub registers: RegisterFile,
     pub baselines: HashMap<u8, IdentityBaseline>,
@@ -140,7 +143,7 @@ pub struct ScrawlVM {
     pub instruction_timeout_secs: f64,
     pub backend: MathBackend,
     trace_events: Vec<TraceEvent>,
-    trace_hooks: Vec<Box<dyn Fn(&TraceEvent)>>,
+    trace_hooks: Vec<TraceHook>,
     call_stack: Vec<usize>,
 }
 

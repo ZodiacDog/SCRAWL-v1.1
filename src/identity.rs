@@ -98,7 +98,7 @@ pub fn ml_identity_chain(seed: u64, depth: usize) -> Vec<u64> {
     let mut chain = Vec::with_capacity(depth + 1);
     chain.push(seed);
 
-    let mut a = (seed & 0xFFFFFFFF) as u64;
+    let mut a = seed & 0xFFFFFFFF;
     let mut a_sq = a as u128 * a as u128;
 
     for _ in 0..depth {
@@ -265,7 +265,7 @@ impl IdentityBaseline {
         data.extend_from_slice(&seed.to_le_bytes());
         data.extend_from_slice(&(depth as u32).to_le_bytes());
         for &val in chain {
-            data.extend_from_slice(&(val & 0xFFFFFFFFFFFFFFFF).to_le_bytes());
+            data.extend_from_slice(&val.to_le_bytes());
         }
         let hash = sha256(&data);
         let mut fp = [0u8; 8];
@@ -281,7 +281,7 @@ impl IdentityBaseline {
         data.extend_from_slice(&self.fingerprint);
         data.extend_from_slice(&pattern_id.to_le_bytes());
         let chain_idx = (pattern_id as usize) % self.chain.len();
-        data.extend_from_slice(&(self.chain[chain_idx] & 0xFFFFFFFFFFFFFFFF).to_le_bytes());
+        data.extend_from_slice(&self.chain[chain_idx].to_le_bytes());
         let pattern = sha256(&data);
         self.pattern_cache.insert(pattern_id, pattern);
         pattern
@@ -377,7 +377,7 @@ impl IdentityHandshake {
         data.extend_from_slice(&low.to_le_bytes());
         data.extend_from_slice(&high.to_le_bytes());
         for &val in &baseline.chain {
-            data.extend_from_slice(&(val & 0xFFFFFFFFFFFFFFFF).to_le_bytes());
+            data.extend_from_slice(&val.to_le_bytes());
         }
         sha256(&data)
     }
