@@ -61,7 +61,8 @@ impl MathBackend {
 
 /// Human-readable description of active backend and detected CPU SIMD features.
 pub fn backend_info(active: MathBackend) -> String {
-    let mut simd = Vec::new();
+    #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(unused_mut))]
+    let mut simd: Vec<&'static str> = Vec::new();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
