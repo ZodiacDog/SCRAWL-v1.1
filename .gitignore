@@ -3,3 +3,5 @@
 benchmarks/results.json
 .idea/
 *.swp
+__pycache__/
+*.pyc

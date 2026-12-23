@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.0] - 2026-12-23
+
+**Creator:** Michael L. McKnight (ML) / ML Innovations Research Lab  
+**Contributor:** Korg (AI assistant, Grok Bot)
+
+### Added
+- **Full 84-opcode base ISA execution** (`src/vm.rs`, `src/vm_ops.rs`): implemented all 40 previously trapping base opcodes across Execution, State, Identity, Consensus, Tensor, and Attention (`unimplemented_opcodes()` is now empty).
+- **Deterministic cooperative concurrency & messaging**: `X_FORK`, `X_JOIN`, `X_SPAWN`, `X_KILL`, `X_SLEEP`, `X_WAKE`, `X_RESUME`, `S_PUBLISH`, `S_SUBSCRIBE`, `S_WATCH`, `S_DELTA`, `S_APPLY`, and `S_PREFETCH`.
+- **Higher-Level ROSETTA (`src/rosetta_hl.rs`)**: `let` variables, `fn` functions, structured `if / else`, `while`, `for`, and `module` / `import`, lowering to canonical labeled ROSETTA without changing bytes for existing canonical `.rosetta`/`.scrawl` programs.
+- **Safety boundary**: enforced VM step-limit trapping (`with_max_steps` / `set_max_steps`) and HMAC-SHA256 signed SYNAPSE frames (`SYNAPSE_FLAG_SIGNED = 0x02`, `encode_signed_frame`, `decode_verified_frame`, `verify_frame_signature`).
+- **Standard Host Interface**: `ScrawlHost`, `HostProgram`, `HostInputs`, `HostOutput` in Rust (`src/host.rs`) and Python (`python/scrawl/host.py`).
+- **VecMatrix Linear Algebra (`src/linalg.rs`, `LinAlgOp` 0x80–0x8E)**: `solve`, `lstsq`, `inv`, `pinv`, `nullspace`, `colspace`, `rowspace`, `gram_schmidt`, `matpow`, `matexp`, `matlog`, `det`, `trace`, `rank`, and `C64` complex matrix/vector operations.
+- **Optional GPU backend (`--features gpu`)**: `MathBackend::Gpu` dynamic OpenCL GEMM with clean fallback to `BlockedSimd` when no GPU is present (compile- and fallback-tested on CPU-only hardware; no physical GPU speedup claimed).
+- **Pure-Python SCRAWL package (`python/scrawl/`)** and Rust/Python cross-language parity tests (`python/tests/test_parity.py`).
+- **New example programs**: `self/programs/countdown_hl.rosetta`, `self/programs/linear_system_hl.rosetta`, `self/programs/concurrent_pubsub.rosetta`, `self/programs/identity_protocol.rosetta`.
+
 ## [1.5.0] — 2026-12-20
 
 Created by Michael L. McKnight (ML) / ML Innovations Research Lab (`ml.innovations.research.lab@gmail.com`). v1.5.0 ML tensor, dtype, scalar arithmetic, and SIMD/BLAS backend upgrades by Korg (AI assistant, Grok Bot), contributor.

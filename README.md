@@ -1,17 +1,17 @@
-# SCRAWL v1.5
+# SCRAWL v1.6
 
 **Structured Compressed Runtime for Agent-to-Agent Workload Language**
 
 ```
-Rust implementation · 84 base opcodes + LEX_CALL idioms + 15 scalar ops · ML tensor engine · ROSETTA v1.5 · zero required runtime dependencies
+Rust + Python implementations · all 84 base opcodes + LEX_CALL + 15 scalar + 15 VecMatrix linalg ops · ROSETTA v1.6 (canonical + higher-level) · signed SYNAPSE frames · zero required runtime dependencies
 ```
 
 SCRAWL is a binary instruction set and runtime for AI agent communication. Where existing protocols treat agent messages as text to be parsed, SCRAWL treats them as programs to be executed — 84 opcodes across six domains, transmitted in a compact binary wire format, with delta compression derived from the ML Identity equation. One agent compiles intent into SCRAWL instructions; the receiving agent executes them directly on a register-based VM.
 
-This repository is the **Rust implementation**, including the **ROSETTA v1.5 compiler and decompiler** (`src/rosetta.rs`, `cargo run --bin rosetta`), documentation, and ROSETTA example programs. The Python reference core (`python/src/`, the Python ROSETTA v1.1 compiler `rosetta.py`, and the 552 Python tests described in earlier write-ups) is **not included here** and is not fabricated in this tree.
+This repository includes both the **Rust implementation** (`src/`) and the **pure-Python implementation** (`python/scrawl/`), sharing byte-identical SYNAPSE frames, ROSETTA v1.6 canonical + higher-level compilation, a standard `ScrawlHost` interface, and cross-language parity tests (`python/tests/test_parity.py`).
 
 **Creator:** Michael L. McKnight (ML) / ML Innovations Research Lab  
-**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3/v1.4 ROSETTA compiler; v1.5 ML tensor, dtype, scalar, and SIMD/BLAS backend upgrades  
+**Contributor:** Korg (AI assistant, Grok Bot) — v1.2 fixes and the idiom layer; v1.3/v1.4 ROSETTA compiler; v1.5 ML tensor, dtype, scalar, and SIMD/BLAS backend upgrades; v1.6 full 84-opcode VM completion, higher-level ROSETTA, signed frames, step limits, deterministic concurrency/pub-sub, VecMatrix linear algebra, optional GPU backend, host interface, and Python implementation  
 **Contact:** `ml.innovations.research.lab@gmail.com`
 
 ## Quick Start
@@ -65,6 +65,25 @@ Save those four lines as `heartbeat.rosetta`, then:
 cargo run --bin rosetta -- list heartbeat.rosetta     # text | mnemonic | SYNAPSE bytes
 cargo run --bin rosetta -- run heartbeat.rosetta      # yielded: [1]
 ```
+
+## What's New in v1.6.0 (Full ISA, Higher-Level ROSETTA, Safety Boundary, Concurrency, VecMatrix LinAlg & Python Core)
+
+SCRAWL v1.6.0 preserves **100% backward compatibility** with all existing `.rosetta`/`.scrawl` programs and SYNAPSE binary frames while delivering:
+
+- **All 84 Base Opcodes Executed (0 unimplemented traps):**
+  - Execution & deterministic cooperative concurrency: `X_FORK`, `X_JOIN`, `X_SPAWN`, `X_KILL`, `X_SLEEP` (virtual clock), `X_WAKE`, `X_RESUME`.
+  - State & messaging: `S_DELTA`, `S_APPLY`, `S_PUBLISH`, `S_SUBSCRIBE`, `S_WATCH`, `S_PREFETCH`.
+  - Identity cryptography: `I_RECONSTRUCT`, `I_ROTATE`, `I_CHALLENGE`, `I_RESPOND`, `I_BIND`, `I_UNBIND`, `I_SPLIT` (Shamir secret sharing over GF(2^61 - 1)).
+  - Consensus lifecycle: `C_ESCALATE`, `C_TIMEOUT`, `C_REVOKE`, `C_DELEGATE`, `C_VETO`, `C_RATIFY`.
+  - Tensor & Attention: `T_QUANTIZE`, `T_BROADCAST`, `T_RANDOM` (deterministic SplitMix64), plus `A_MASK`, `A_FOCUS`, `A_SCATTER`, `A_GATHER`, `A_CROSS`, `A_MULTI`, `A_SPARSE`, `A_LINEAR`, `A_FLASH` (tiled online softmax), `A_WINDOW`, `A_POOL`, `A_TOPK`.
+- **Higher-Level ROSETTA (`src/rosetta_hl.rs`):** Named variables (`let`), functions (`fn` / `return`), structured `if / else`, `while`, `for .. in`, and `module` / `import`, lowering cleanly to canonical labeled ROSETTA and standard SYNAPSE bytes. See `self/programs/countdown_hl.rosetta`.
+- **Safety Boundary:**
+  - Enforced execution step limit (`ScrawlVM::with_max_steps`) that traps cleanly on infinite loops instead of stopping silently.
+  - Authenticated SYNAPSE frames (`SYNAPSE_FLAG_SIGNED = 0x02`) using pure-Rust HMAC-SHA256 with constant-time verification and 8-byte `key_id`.
+- **Standard Host Interface:** Uniform `ScrawlHost`, `HostProgram`, `HostInputs`, and `HostOutput` in both Rust (`src/host.rs`) and Python (`python/scrawl/host.py`).
+- **VecMatrix Linear Algebra (`src/linalg.rs`, `LinAlgOp` 0x80–0x8E):** `linalg.solve`, `linalg.lstsq`, `linalg.inv`, `linalg.pinv`, `linalg.nullspace`, `linalg.colspace`, `linalg.rowspace`, `linalg.gram_schmidt`, `linalg.matpow`, `linalg.matexp`, `linalg.matlog`, `linalg.det`, `linalg.trace`, `linalg.rank`, and `linalg.complex` (`C64` complex matrix/vector operations).
+- **Optional GPU Backend (`--features gpu`):** `MathBackend::Gpu` dynamically probes for an OpenCL GPU at runtime and cleanly falls back to `BlockedSimd` CPU GEMM when no GPU is present (note: GPU execution has not been benchmarked on physical GPU hardware in this build; only compile-time and CPU fallback paths are verified on CPU-only machines).
+- **Complete Python Implementation (`python/scrawl/`):** Zero-dependency Python 3 VM, SYNAPSE encoder/decoder (including signed frames), ROSETTA canonical + higher-level compiler/decompiler, VecMatrix linalg, `ScrawlHost`, and cross-language Rust/Python parity tests (`python3 -m unittest discover -s python/tests -v`).
 
 ## What's New in v1.5.0 (ML & Numerical Upgrades)
 
