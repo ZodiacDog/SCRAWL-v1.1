@@ -47,6 +47,7 @@ pub mod identity;
 pub mod registers;
 pub mod backend;
 pub mod tensor_ops;
+pub mod linalg;
 pub mod synapse;
 pub mod idioms;
 pub mod vm;

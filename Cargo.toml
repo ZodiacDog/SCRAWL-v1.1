@@ -1,6 +1,6 @@
 [package]
 name = "scrawl"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 authors = [
     "Michael L. McKnight (ML) <ml.innovations.research.lab@gmail.com>",
@@ -17,6 +17,8 @@ rust-version = "1.70"
 default = []
 # Optional system CBLAS backend (links system libblas via cblas_dgemm)
 blas = []
+# Optional dynamic OpenCL GPU backend for GEMM (falls back to CPU when no GPU is present)
+gpu = []
 
 [dependencies]
 # Zero external runtime dependencies

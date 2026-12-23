@@ -550,7 +550,7 @@ fn decompose_cholesky(src: &Tensor) -> Result<Vec<Tensor>, String> {
 
 /// One-sided Jacobi SVD for m >= n: A = U (m x n) @ diag(S) @ Vt (n x n).
 /// For m < n, computes SVD of A^T and transposes factors back.
-fn decompose_svd(src: &Tensor) -> Result<Vec<Tensor>, String> {
+pub(crate) fn decompose_svd(src: &Tensor) -> Result<Vec<Tensor>, String> {
     let (m, n) = (src.shape[0], src.shape[1]);
     if m < n {
         let mut at = vec![0.0; n * m];

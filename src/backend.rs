@@ -16,6 +16,7 @@ pub enum MathBackend {
     Naive,
     BlockedSimd,
     Blas,
+    Gpu,
 }
 
 impl MathBackend {
@@ -36,6 +37,7 @@ impl MathBackend {
             "naive" => Some(Self::Naive),
             "blocked" | "simd" | "blocked-simd" | "blocked_simd" => Some(Self::BlockedSimd),
             "blas" | "cblas" => Some(Self::Blas),
+            "gpu" | "opencl" => Some(Self::Gpu),
             _ => None,
         }
     }
@@ -51,11 +53,21 @@ impl MathBackend {
             Self::Naive => "naive",
             Self::BlockedSimd => "blocked-simd",
             Self::Blas => "blas",
+            Self::Gpu => "gpu",
         }
     }
 
     pub fn blas_compiled() -> bool {
         cfg!(feature = "blas")
+    }
+
+    pub fn gpu_compiled() -> bool {
+        cfg!(feature = "gpu")
+    }
+
+    /// True if the optional `gpu` feature is compiled AND a usable GPU device is detected at runtime.
+    pub fn gpu_available() -> bool {
+        gpu_runtime::is_available()
     }
 }
 
@@ -81,10 +93,12 @@ pub fn backend_info(active: MathBackend) -> String {
         simd.join("+")
     };
     format!(
-        "active={}, cpu_simd={}, blas_feature={}, gpu=none (CPU-only)",
+        "active={}, cpu_simd={}, blas_feature={}, gpu_feature={}, gpu_available={}",
         active.name(),
         simd_str,
-        MathBackend::blas_compiled()
+        MathBackend::blas_compiled(),
+        MathBackend::gpu_compiled(),
+        MathBackend::gpu_available()
     )
 }
 
@@ -113,6 +127,7 @@ pub fn gemm_f64(
         MathBackend::Naive => gemm_naive(m, n, k, a, b, c),
         MathBackend::BlockedSimd => gemm_blocked_simd(m, n, k, a, b, c),
         MathBackend::Blas => gemm_blas_or_fallback(m, n, k, a, b, c),
+        MathBackend::Gpu => gemm_gpu_or_fallback(m, n, k, a, b, c),
     }
 }
 
@@ -312,6 +327,285 @@ fn gemm_blas_or_fallback(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], c: 
     #[cfg(not(feature = "blas"))]
     {
         gemm_blocked_simd(m, n, k, a, b, c);
+    }
+}
+
+fn gemm_gpu_or_fallback(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], c: &mut [f64]) {
+    if gpu_runtime::try_gemm_f64(m, n, k, a, b, c) {
+        return;
+    }
+    // Clean fallback to CPU SIMD backend when no GPU runtime/device is present.
+    gemm_blocked_simd(m, n, k, a, b, c);
+}
+
+#[cfg(feature = "gpu")]
+mod gpu_runtime {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+    use std::sync::OnceLock;
+
+    const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
+    const CL_MEM_READ_ONLY: u64 = 1 << 2;
+    const CL_MEM_WRITE_ONLY: u64 = 1 << 1;
+    const CL_MEM_COPY_HOST_PTR: u64 = 1 << 5;
+    const CL_TRUE: c_uint = 1;
+    const RTLD_LAZY: c_int = 1;
+
+    const GEMM_KERNEL_SRC: &str = r#"
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+__kernel void gemm_f64(
+    const int M, const int N, const int K,
+    __global const double* A,
+    __global const double* B,
+    __global double* C
+) {
+    int row = get_global_id(0);
+    int col = get_global_id(1);
+    if (row < M && col < N) {
+        double acc = 0.0;
+        for (int p = 0; p < K; ++p) {
+            acc += A[row * K + p] * B[p * N + col];
+        }
+        C[row * N + col] = acc;
+    }
+}
+"#;
+
+    #[cfg(unix)]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type ClGetPlatformIDs = unsafe extern "C" fn(c_uint, *mut *mut c_void, *mut c_uint) -> c_int;
+    type ClGetDeviceIDs = unsafe extern "C" fn(*mut c_void, u64, c_uint, *mut *mut c_void, *mut c_uint) -> c_int;
+    type ClCreateContext = unsafe extern "C" fn(*const isize, c_uint, *const *mut c_void, *const c_void, *mut c_void, *mut c_int) -> *mut c_void;
+    type ClCreateCommandQueue = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_int) -> *mut c_void;
+    type ClCreateProgramWithSource = unsafe extern "C" fn(*mut c_void, c_uint, *const *const c_char, *const usize, *mut c_int) -> *mut c_void;
+    type ClBuildProgram = unsafe extern "C" fn(*mut c_void, c_uint, *const *mut c_void, *const c_char, *const c_void, *mut c_void) -> c_int;
+    type ClCreateKernel = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> *mut c_void;
+    type ClCreateBuffer = unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void, *mut c_int) -> *mut c_void;
+    type ClSetKernelArg = unsafe extern "C" fn(*mut c_void, c_uint, usize, *const c_void) -> c_int;
+    type ClEnqueueNDRangeKernel = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, *const usize, *const usize, *const usize, c_uint, *const *mut c_void, *mut *mut c_void) -> c_int;
+    type ClEnqueueReadBuffer = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, usize, usize, *mut c_void, c_uint, *const *mut c_void, *mut *mut c_void) -> c_int;
+    type ClReleaseMemObject = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct OpenClState {
+        context: *mut c_void,
+        queue: *mut c_void,
+        kernel: *mut c_void,
+        create_buffer: ClCreateBuffer,
+        set_kernel_arg: ClSetKernelArg,
+        enqueue_ndrange: ClEnqueueNDRangeKernel,
+        enqueue_read: ClEnqueueReadBuffer,
+        release_mem: ClReleaseMemObject,
+    }
+
+    unsafe impl Send for OpenClState {}
+    unsafe impl Sync for OpenClState {}
+
+    static OPENCL: OnceLock<Option<OpenClState>> = OnceLock::new();
+
+    #[cfg(unix)]
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Option<T> {
+        let cname = CString::new(name).ok()?;
+        let ptr = dlsym(handle, cname.as_ptr());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    #[cfg(unix)]
+    fn init_opencl() -> Option<OpenClState> {
+        let candidates = ["libOpenCL.so.1", "libOpenCL.so", "OpenCL.framework/OpenCL"];
+        let mut handle = std::ptr::null_mut();
+        for name in candidates {
+            if let Ok(cname) = CString::new(name) {
+                let h = unsafe { dlopen(cname.as_ptr(), RTLD_LAZY) };
+                if !h.is_null() {
+                    handle = h;
+                    break;
+                }
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        unsafe {
+            let get_platforms: ClGetPlatformIDs = load_sym(handle, "clGetPlatformIDs")?;
+            let get_devices: ClGetDeviceIDs = load_sym(handle, "clGetDeviceIDs")?;
+            let create_context: ClCreateContext = load_sym(handle, "clCreateContext")?;
+            let create_queue: ClCreateCommandQueue = load_sym(handle, "clCreateCommandQueue")?;
+            let create_program: ClCreateProgramWithSource = load_sym(handle, "clCreateProgramWithSource")?;
+            let build_program: ClBuildProgram = load_sym(handle, "clBuildProgram")?;
+            let create_kernel: ClCreateKernel = load_sym(handle, "clCreateKernel")?;
+            let create_buffer: ClCreateBuffer = load_sym(handle, "clCreateBuffer")?;
+            let set_kernel_arg: ClSetKernelArg = load_sym(handle, "clSetKernelArg")?;
+            let enqueue_ndrange: ClEnqueueNDRangeKernel = load_sym(handle, "clEnqueueNDRangeKernel")?;
+            let enqueue_read: ClEnqueueReadBuffer = load_sym(handle, "clEnqueueReadBuffer")?;
+            let release_mem: ClReleaseMemObject = load_sym(handle, "clReleaseMemObject")?;
+
+            let mut num_platforms: c_uint = 0;
+            if get_platforms(0, std::ptr::null_mut(), &mut num_platforms) != 0 || num_platforms == 0 {
+                return None;
+            }
+            let mut platforms = vec![std::ptr::null_mut(); num_platforms as usize];
+            if get_platforms(num_platforms, platforms.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                return None;
+            }
+
+            let mut device = std::ptr::null_mut();
+            for plat in platforms {
+                let mut num_dev: c_uint = 0;
+                if get_devices(plat, CL_DEVICE_TYPE_GPU, 1, &mut device, &mut num_dev) == 0 && num_dev > 0 {
+                    break;
+                }
+            }
+            if device.is_null() {
+                return None;
+            }
+
+            let mut err: c_int = 0;
+            let context = create_context(std::ptr::null(), 1, &device, std::ptr::null(), std::ptr::null_mut(), &mut err);
+            if err != 0 || context.is_null() {
+                return None;
+            }
+            let queue = create_queue(context, device, 0, &mut err);
+            if err != 0 || queue.is_null() {
+                return None;
+            }
+            let src = CString::new(GEMM_KERNEL_SRC).ok()?;
+            let src_ptr = src.as_ptr();
+            let src_len = GEMM_KERNEL_SRC.len();
+            let program = create_program(context, 1, &src_ptr, &src_len, &mut err);
+            if err != 0 || program.is_null() {
+                return None;
+            }
+            if build_program(program, 1, &device, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            let kname = CString::new("gemm_f64").ok()?;
+            let kernel = create_kernel(program, kname.as_ptr(), &mut err);
+            if err != 0 || kernel.is_null() {
+                return None;
+            }
+
+            Some(OpenClState {
+                context,
+                queue,
+                kernel,
+                create_buffer,
+                set_kernel_arg,
+                enqueue_ndrange,
+                enqueue_read,
+                release_mem,
+            })
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn init_opencl() -> Option<OpenClState> {
+        None
+    }
+
+    pub fn is_available() -> bool {
+        OPENCL.get_or_init(init_opencl).is_some()
+    }
+
+    pub fn try_gemm_f64(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], c: &mut [f64]) -> bool {
+        let Some(state) = OPENCL.get_or_init(init_opencl).as_ref() else {
+            return false;
+        };
+        unsafe {
+            let mut err: c_int = 0;
+            let buf_a = (state.create_buffer)(
+                state.context,
+                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                std::mem::size_of_val(a),
+                a.as_ptr() as *mut c_void,
+                &mut err,
+            );
+            if err != 0 || buf_a.is_null() { return false; }
+            let buf_b = (state.create_buffer)(
+                state.context,
+                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                std::mem::size_of_val(b),
+                b.as_ptr() as *mut c_void,
+                &mut err,
+            );
+            if err != 0 || buf_b.is_null() {
+                (state.release_mem)(buf_a);
+                return false;
+            }
+            let buf_c = (state.create_buffer)(
+                state.context,
+                CL_MEM_WRITE_ONLY,
+                std::mem::size_of_val(c),
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            if err != 0 || buf_c.is_null() {
+                (state.release_mem)(buf_a);
+                (state.release_mem)(buf_b);
+                return false;
+            }
+
+            let m_i32 = m as c_int;
+            let n_i32 = n as c_int;
+            let k_i32 = k as c_int;
+            let mut ok = true;
+            ok &= (state.set_kernel_arg)(state.kernel, 0, std::mem::size_of::<c_int>(), &m_i32 as *const _ as *const c_void) == 0;
+            ok &= (state.set_kernel_arg)(state.kernel, 1, std::mem::size_of::<c_int>(), &n_i32 as *const _ as *const c_void) == 0;
+            ok &= (state.set_kernel_arg)(state.kernel, 2, std::mem::size_of::<c_int>(), &k_i32 as *const _ as *const c_void) == 0;
+            ok &= (state.set_kernel_arg)(state.kernel, 3, std::mem::size_of::<*mut c_void>(), &buf_a as *const _ as *const c_void) == 0;
+            ok &= (state.set_kernel_arg)(state.kernel, 4, std::mem::size_of::<*mut c_void>(), &buf_b as *const _ as *const c_void) == 0;
+            ok &= (state.set_kernel_arg)(state.kernel, 5, std::mem::size_of::<*mut c_void>(), &buf_c as *const _ as *const c_void) == 0;
+
+            let global = [m, n];
+            if ok {
+                ok &= (state.enqueue_ndrange)(
+                    state.queue,
+                    state.kernel,
+                    2,
+                    std::ptr::null(),
+                    global.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ) == 0;
+            }
+            if ok {
+                ok &= (state.enqueue_read)(
+                    state.queue,
+                    buf_c,
+                    CL_TRUE,
+                    0,
+                    std::mem::size_of_val(c),
+                    c.as_mut_ptr() as *mut c_void,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ) == 0;
+            }
+
+            (state.release_mem)(buf_a);
+            (state.release_mem)(buf_b);
+            (state.release_mem)(buf_c);
+            ok
+        }
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+mod gpu_runtime {
+    pub fn is_available() -> bool {
+        false
+    }
+
+    pub fn try_gemm_f64(_m: usize, _n: usize, _k: usize, _a: &[f64], _b: &[f64], _c: &mut [f64]) -> bool {
+        false
     }
 }
 

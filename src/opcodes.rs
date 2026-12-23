@@ -218,7 +218,43 @@ pub enum ScalarOp {
     FLoad = 0x7E,
 }
 
-/// Unified opcode covering the 84 base instructions, LEX_CALL (0x60), and ScalarOp (0x70–0x7E).
+/// Complex matrix/vector operations for `LA_COMPLEX` (0x8E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComplexMatrixOp {
+    Add    = 0,
+    Sub    = 1,
+    Mul    = 2,
+    MatMul = 3,
+    Conj   = 4,
+    Abs    = 5,
+    Inv    = 6,
+    Solve  = 7,
+    Exp    = 8,
+}
+
+/// VecMatrix linear algebra extension (0x80–0x8E): 15 opcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LinAlgOp {
+    Solve       = 0x80,
+    LstSq       = 0x81,
+    Inv         = 0x82,
+    Pinv        = 0x83,
+    NullSpace   = 0x84,
+    ColSpace    = 0x85,
+    RowSpace    = 0x86,
+    GramSchmidt = 0x87,
+    MatPow      = 0x88,
+    MatExp      = 0x89,
+    MatLog      = 0x8A,
+    Det         = 0x8B,
+    Trace       = 0x8C,
+    Rank        = 0x8D,
+    ComplexOp   = 0x8E,
+}
+
+/// Unified opcode covering the 84 base instructions, LEX_CALL (0x60), ScalarOp (0x70–0x7E), and LinAlgOp (0x80–0x8E).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     Tensor(TensorOp),
@@ -229,6 +265,7 @@ pub enum Opcode {
     Identity(IdentityOp),
     Lexicon(LexiconOp),
     Scalar(ScalarOp),
+    LinAlg(LinAlgOp),
 }
 
 impl Opcode {
@@ -335,6 +372,21 @@ impl Opcode {
             0x7C => Some(Self::Scalar(ScalarOp::F2I)),
             0x7D => Some(Self::Scalar(ScalarOp::FCmp)),
             0x7E => Some(Self::Scalar(ScalarOp::FLoad)),
+            0x80 => Some(Self::LinAlg(LinAlgOp::Solve)),
+            0x81 => Some(Self::LinAlg(LinAlgOp::LstSq)),
+            0x82 => Some(Self::LinAlg(LinAlgOp::Inv)),
+            0x83 => Some(Self::LinAlg(LinAlgOp::Pinv)),
+            0x84 => Some(Self::LinAlg(LinAlgOp::NullSpace)),
+            0x85 => Some(Self::LinAlg(LinAlgOp::ColSpace)),
+            0x86 => Some(Self::LinAlg(LinAlgOp::RowSpace)),
+            0x87 => Some(Self::LinAlg(LinAlgOp::GramSchmidt)),
+            0x88 => Some(Self::LinAlg(LinAlgOp::MatPow)),
+            0x89 => Some(Self::LinAlg(LinAlgOp::MatExp)),
+            0x8A => Some(Self::LinAlg(LinAlgOp::MatLog)),
+            0x8B => Some(Self::LinAlg(LinAlgOp::Det)),
+            0x8C => Some(Self::LinAlg(LinAlgOp::Trace)),
+            0x8D => Some(Self::LinAlg(LinAlgOp::Rank)),
+            0x8E => Some(Self::LinAlg(LinAlgOp::ComplexOp)),
             _ => None,
         }
     }
@@ -350,6 +402,7 @@ impl Opcode {
             Self::Identity(op) => op as u8,
             Self::Lexicon(op) => op as u8,
             Self::Scalar(op) => op as u8,
+            Self::LinAlg(op) => op as u8,
         }
     }
 
@@ -456,6 +509,21 @@ impl Opcode {
             Self::Scalar(ScalarOp::F2I) => "F2I",
             Self::Scalar(ScalarOp::FCmp) => "FCMP",
             Self::Scalar(ScalarOp::FLoad) => "FLOAD",
+            Self::LinAlg(LinAlgOp::Solve) => "LA_SOLVE",
+            Self::LinAlg(LinAlgOp::LstSq) => "LA_LSTSQ",
+            Self::LinAlg(LinAlgOp::Inv) => "LA_INV",
+            Self::LinAlg(LinAlgOp::Pinv) => "LA_PINV",
+            Self::LinAlg(LinAlgOp::NullSpace) => "LA_NULLSPACE",
+            Self::LinAlg(LinAlgOp::ColSpace) => "LA_COLSPACE",
+            Self::LinAlg(LinAlgOp::RowSpace) => "LA_ROWSPACE",
+            Self::LinAlg(LinAlgOp::GramSchmidt) => "LA_GRAM_SCHMIDT",
+            Self::LinAlg(LinAlgOp::MatPow) => "LA_MATPOW",
+            Self::LinAlg(LinAlgOp::MatExp) => "LA_MATEXP",
+            Self::LinAlg(LinAlgOp::MatLog) => "LA_MATLOG",
+            Self::LinAlg(LinAlgOp::Det) => "LA_DET",
+            Self::LinAlg(LinAlgOp::Trace) => "LA_TRACE",
+            Self::LinAlg(LinAlgOp::Rank) => "LA_RANK",
+            Self::LinAlg(LinAlgOp::ComplexOp) => "LA_COMPLEX",
         }
     }
 }
@@ -468,4 +536,9 @@ pub fn all_base_opcodes() -> Vec<Opcode> {
 /// All 15 v1.5 scalar arithmetic opcodes (0x70–0x7E).
 pub fn all_scalar_opcodes() -> Vec<Opcode> {
     (0x70u8..=0x7E).filter_map(Opcode::from_byte).collect()
+}
+
+/// All 15 v1.6 VecMatrix linear algebra opcodes (0x80–0x8E).
+pub fn all_linalg_opcodes() -> Vec<Opcode> {
+    (0x80u8..=0x8E).filter_map(Opcode::from_byte).collect()
 }
