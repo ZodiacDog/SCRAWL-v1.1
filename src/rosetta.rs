@@ -48,7 +48,7 @@ use crate::opcodes::*;
 use crate::synapse::{Instruction, Operand, SynapseDecoder, SynapseEncoder, SYNAPSE_FLAG_LEXICON};
 
 /// Version of the ROSETTA text language implemented here.
-pub const ROSETTA_VERSION: &str = "1.5";
+pub const ROSETTA_VERSION: &str = "1.6";
 
 /// Register bank sizes in the v1.2 VM (`registers.rs`): R0-R255, TR0-TR63, CR0-CR15.
 pub const GENERAL_REGISTERS: i64 = 256;
@@ -1422,9 +1422,12 @@ fn resolve_labels(
             !(p.is_ascii_alphanumeric() || p == '_' || p == '.')
         };
         if !in_str && boundary {
-            let kw = ["goto", "call"]
+            let kw = ["goto", "call", "handler=", "entry=", "targets="]
                 .into_iter()
-                .find(|k| text[i..].starts_with(k) && text[i + k.len()..].starts_with([' ', '\t']));
+                .find(|k| {
+                    text[i..].starts_with(k)
+                        && (k.ends_with('=') || text[i + k.len()..].starts_with([' ', '\t']))
+                });
             if let Some(kw) = kw {
                 let mut j = i + kw.len();
                 while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
@@ -1463,7 +1466,19 @@ fn resolve_labels(
 /// A line `name:` defines a label at the index of the next instruction, and
 /// `goto name`, `loop R1: goto name` and `call name` jump there. Labels are
 /// resolved in two passes, so a jump can point forward.
+pub fn compile_program_with_dir(source: &str, base_dir: Option<&str>) -> Result<Program, CompileError> {
+    if crate::rosetta_hl::is_hl_source(source) {
+        let lowered = crate::rosetta_hl::lower_hl(source, &std::collections::HashMap::new(), base_dir)?;
+        return compile_canonical_program(&lowered);
+    }
+    compile_canonical_program(source)
+}
+
 pub fn compile_program(source: &str) -> Result<Program, CompileError> {
+    compile_program_with_dir(source, None)
+}
+
+fn compile_canonical_program(source: &str) -> Result<Program, CompileError> {
     use std::collections::HashMap;
     let lines: Vec<(usize, &str)> = source
         .lines()

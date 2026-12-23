@@ -53,3 +53,5 @@ pub mod synapse;
 pub mod idioms;
 pub mod vm;
 pub mod rosetta;
+pub mod rosetta_hl;
+pub mod host;

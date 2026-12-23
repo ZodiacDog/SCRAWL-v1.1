@@ -67,16 +67,19 @@ impl C64 {
         self.im.atan2(self.re)
     }
 
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn add(self, rhs: Self) -> Self {
         Self::new(self.re + rhs.re, self.im + rhs.im)
     }
 
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn sub(self, rhs: Self) -> Self {
         Self::new(self.re - rhs.re, self.im - rhs.im)
     }
 
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn mul(self, rhs: Self) -> Self {
         Self::new(
@@ -85,6 +88,7 @@ impl C64 {
         )
     }
 
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn div(self, rhs: Self) -> Result<Self, String> {
         let denom = rhs.norm_sq();

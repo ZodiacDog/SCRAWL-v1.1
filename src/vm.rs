@@ -469,11 +469,7 @@ impl ScrawlVM {
                 let jumped = self.execute_instruction(&inst, program, result);
                 result.instructions_executed += 1;
 
-                let next_state = if !result.success {
-                    TaskState::Finished
-                } else if self.registers.halted {
-                    TaskState::Finished
-                } else if self.registers.pc >= program.len() {
+                let next_state = if !result.success || self.registers.halted || self.registers.pc >= program.len() {
                     TaskState::Finished
                 } else {
                     TaskState::Ready
@@ -721,7 +717,7 @@ impl ScrawlVM {
                         let agents_len = proposal.agents.len();
                         let required = (agents_len as f64 * proposal.quorum).ceil().max(1.0) as usize;
                         let approve_count = proposal.votes.values().filter(|&&v| v == 0).count();
-                        if proposal.rejected {
+                        if proposal.rejected || proposal.revoked || proposal.vetoed {
                             (false, 0u64, approve_count, required, true)
                         } else if approve_count >= required {
                             let data_val = proposal.data;

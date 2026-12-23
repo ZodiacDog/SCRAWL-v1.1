@@ -1,0 +1,24 @@
+# ═══════════════════════════════════════════════════════════════
+# SCRAWL-in-SCRAWL: Full Identity Protocol (ROSETTA v1.6)
+#
+# Exercises derive, rotate, challenge/respond (prover + verifier),
+# bind/unbind, and Shamir threshold split.
+#
+# Created by Michael L. McKnight (ML) / ML Innovations Research Lab · 2026
+# Contributor: Korg (AI assistant, Grok Bot)
+# ═══════════════════════════════════════════════════════════════
+
+CR0 = identity.derive(seed=0xCAFE, depth=16)
+R0 = scalar.fload(7.0)
+R0 = scalar.f2i(R0)
+CR1 = identity.rotate(CR0, params=R0)
+identity.challenge(CR1, nonce=12345)
+# R1 starts at 0 -> prover mode computes proof into R1
+identity.respond(CR1, proof=R1)
+# Copy proof to R2 and verify -> R2 becomes 1
+R2 = state.load(addr=1)
+identity.respond(CR1, proof=R2)
+identity.bind(CR1, data=R0)
+CR1 = identity.split(n=5, threshold=3)
+yield R2
+halt

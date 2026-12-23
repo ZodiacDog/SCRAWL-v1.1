@@ -1,0 +1,20 @@
+# ═══════════════════════════════════════════════════════════════
+# SCRAWL-in-SCRAWL: VecMatrix Linear Algebra Pipeline (ROSETTA v1.6)
+#
+# Expects host inputs: TR0 = 2x2 matrix A, TR1 = RHS vector b.
+# Computes x = solve(A, b) in TR2, A^-1 in TR3, exp(A) in TR4,
+# Gram-Schmidt orthonormal basis in TR5, det(A), trace(A), and rank(A).
+#
+# Created by Michael L. McKnight (ML) / ML Innovations Research Lab · 2026
+# Contributor: Korg (AI assistant, Grok Bot)
+# ═══════════════════════════════════════════════════════════════
+
+TR2 = linalg.solve(TR0, TR1)
+TR3 = linalg.inv(TR0)
+TR4 = linalg.matexp(TR0)
+TR5 = linalg.gram_schmidt(TR0)
+R0 = linalg.det(TR0)
+R1 = linalg.trace(TR0)
+R2 = linalg.rank(TR0)
+yield R2
+halt

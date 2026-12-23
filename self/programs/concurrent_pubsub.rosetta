@@ -1,0 +1,33 @@
+# ═══════════════════════════════════════════════════════════════
+# SCRAWL-in-SCRAWL: Deterministic Concurrency + Pub/Sub (ROSETTA v1.6)
+#
+# Subscribes a handler to topic 7, spawns two worker tasks that
+# publish values to topic 7, and joins them deterministically.
+#
+# Created by Michael L. McKnight (ML) / ML Innovations Research Lab · 2026
+# Contributor: Korg (AI assistant, Grok Bot)
+# ═══════════════════════════════════════════════════════════════
+
+state.subscribe(topic=7, handler=on_msg)
+execution.spawn(R1, entry=worker_a)
+execution.spawn(R2, entry=worker_b)
+execution.join(barrier=1, timeout_ms=100)
+yield R10
+halt
+
+worker_a:
+R3 = scalar.fload(10.0)
+R3 = scalar.f2i(R3)
+state.publish(R3, topic=7)
+halt
+
+worker_b:
+R4 = scalar.fload(32.0)
+R4 = scalar.f2i(R4)
+state.publish(R4, topic=7)
+halt
+
+on_msg:
+# Published message arrives in R30
+R10 = scalar.add(R10, R30)
+return

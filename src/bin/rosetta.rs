@@ -35,7 +35,8 @@ const USAGE: &str = "usage:
 
 fn read_source(path: &str) -> Result<rosetta::Program, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
-    let program = rosetta::compile_program(&src).map_err(|e| format!("{}: {}", path, e))?;
+    let base_dir = std::path::Path::new(path).parent().and_then(|p| p.to_str());
+    let program = rosetta::compile_program_with_dir(&src, base_dir).map_err(|e| format!("{}: {}", path, e))?;
     for note in &program.notes {
         eprintln!("{}: line {}: note: {}", path, note.line, note.message);
     }
@@ -121,7 +122,7 @@ fn main_inner(args: &[String]) -> Result<(), String> {
             let (backend_opt, path) = match (args.get(1).map(String::as_str), args.get(2).map(String::as_str), args.get(3).map(String::as_str)) {
                 (Some("--backend"), Some(b), Some(p)) => {
                     let parsed = MathBackend::from_name(b)
-                        .ok_or_else(|| format!("unknown backend '{}' (expected naive, blocked, or blas)", b))?;
+                        .ok_or_else(|| format!("unknown backend '{}' (expected naive, blocked, blas, or gpu)", b))?;
                     (Some(parsed), p)
                 }
                 (Some(p), None, None) => (None, p),

@@ -1,0 +1,25 @@
+# ═══════════════════════════════════════════════════════════════
+# SCRAWL-in-SCRAWL: Higher-Level ROSETTA Countdown (ROSETTA v1.6)
+#
+# Rewrite of countdown.rosetta using named variables, structured
+# while loop, and structured if/else blocks.
+# Expected output: yields 3, 2, 1, then 0.
+#
+# Created by Michael L. McKnight (ML) / ML Innovations Research Lab · 2026
+# Contributor: Korg (AI assistant, Grok Bot)
+# ═══════════════════════════════════════════════════════════════
+
+let n = 3
+
+while n > 0 {
+    yield n
+    n = n - 1
+}
+
+if n != 0 {
+    trap(1)
+} else {
+    yield n
+}
+
+halt
