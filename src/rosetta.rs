@@ -76,6 +76,7 @@ pub const MASK_MODES: &[&str] = &["CAUSAL", "SPARSE", "BLOCK", "CUSTOM", "PADDIN
 pub const POOL_MODES: &[&str] = &["MEAN", "MAX", "WEIGHTED"];
 pub const SYNC_MODES: &[&str] = &["BARRIER", "BROADCAST", "REDUCE", "ALLREDUCE"];
 pub const VOTE_VALUES: &[&str] = &["APPROVE", "REJECT", "ABSTAIN"];
+pub const COMPLEX_OPS: &[&str] = &["ADD", "SUB", "MUL", "MATMUL", "CONJ", "ABS", "INV", "SOLVE", "EXP"];
 
 // ═══════════════════════════════════════════════════════════════
 // ERRORS AND NOTES
@@ -155,8 +156,8 @@ const fn legacy(opcode: Opcode, template: &'static str, why: &'static str) -> Fo
 }
 
 use Opcode::{
-    Attention as A, Consensus as C, Execution as X, Identity as I, Scalar as SC, State as S,
-    Tensor as T,
+    Attention as A, Consensus as C, Execution as X, Identity as I, LinAlg as LA, Scalar as SC,
+    State as S, Tensor as T,
 };
 
 /// Every template form, in the order the decompiler prefers them.
@@ -293,6 +294,22 @@ pub const FORMS: &[Form] = &[
     f(SC(ScalarOp::F2I), "{0:R} = scalar.f2i({1:R})"),
     f(SC(ScalarOp::FCmp), "{0:R} = scalar.fcmp({1:R}, {2:R}, op={3:COMPARE})"),
     f(SC(ScalarOp::FLoad), "{0:R} = scalar.fload({1:FLOAT})"),
+    // ── VecMatrix Linear Algebra (v1.6 extension: 0x80–0x8E) ──
+    f(LA(LinAlgOp::Solve), "{0:TR} = linalg.solve({1:TR}, {2:TR})"),
+    f(LA(LinAlgOp::LstSq), "{0:TR} = linalg.lstsq({1:TR}, {2:TR})"),
+    f(LA(LinAlgOp::Inv), "{0:TR} = linalg.inv({1:TR})"),
+    f(LA(LinAlgOp::Pinv), "{0:TR} = linalg.pinv({1:TR})"),
+    f(LA(LinAlgOp::NullSpace), "{0:TR} = linalg.nullspace({1:TR})"),
+    f(LA(LinAlgOp::ColSpace), "{0:TR} = linalg.colspace({1:TR})"),
+    f(LA(LinAlgOp::RowSpace), "{0:TR} = linalg.rowspace({1:TR})"),
+    f(LA(LinAlgOp::GramSchmidt), "{0:TR} = linalg.gram_schmidt({1:TR})"),
+    f(LA(LinAlgOp::MatPow), "{0:TR} = linalg.matpow({1:TR}, exp={2:INT})"),
+    f(LA(LinAlgOp::MatExp), "{0:TR} = linalg.matexp({1:TR})"),
+    f(LA(LinAlgOp::MatLog), "{0:TR} = linalg.matlog({1:TR})"),
+    f(LA(LinAlgOp::Det), "{0:R} = linalg.det({1:TR})"),
+    f(LA(LinAlgOp::Trace), "{0:R} = linalg.trace({1:TR})"),
+    f(LA(LinAlgOp::Rank), "{0:R} = linalg.rank({1:TR})"),
+    f(LA(LinAlgOp::ComplexOp), "{0:TR} = linalg.complex({1:TR}, {2:TR}, op={3:COMPLEX})"),
 ];
 
 /// The canonical vote form (operands on the wire: proposal, agent, vote).
@@ -356,6 +373,7 @@ impl Kind {
             "COMPARE" => Kind::Mode(COMPARE_MODES),
             "MASK" => Kind::Mode(MASK_MODES),
             "POOL" => Kind::Mode(POOL_MODES),
+            "COMPLEX" => Kind::Mode(COMPLEX_OPS),
             "SYNC" => Kind::Mode(SYNC_MODES),
             "VOTE" => Kind::Mode(VOTE_VALUES),
             _ => return None,
@@ -1891,8 +1909,8 @@ mod tests {
                 opcodes.push(form.opcode);
             }
         }
-        // FORMS covers every base opcode except C_VOTE (83) plus 15 v1.5 scalar opcodes = 98.
-        assert_eq!(opcodes.len(), 98);
+        // FORMS covers every base opcode except C_VOTE (83) + 15 scalar + 15 linalg = 113.
+        assert_eq!(opcodes.len(), 113);
     }
 
     #[test]

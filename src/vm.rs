@@ -8,16 +8,26 @@
 //!
 //! ML Innovations Research Lab · M. L. McKnight · Korg (AI assistant, Grok Bot) · 2026
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::backend::{gemm_f64, MathBackend};
-use crate::identity::{IdentityBaseline, ml_algebraic_verify};
+use crate::identity::{ml_algebraic_verify, sha256, IdentityBaseline};
 use crate::idioms;
+use crate::linalg::{
+    linalg_colspace, linalg_complex_op, linalg_det, linalg_gram_schmidt, linalg_inv, linalg_lstsq,
+    linalg_mat_exp, linalg_mat_log, linalg_mat_pow, linalg_nullspace, linalg_pinv, linalg_rank,
+    linalg_rowspace, linalg_solve, linalg_trace,
+};
 use crate::opcodes::*;
 use crate::registers::{DType, RegisterFile, Tensor};
 use crate::synapse::{Instruction, Operand};
 use crate::tensor_ops::{tensor_decompose, tensor_einsum, tensor_slice, tensor_transform};
+use crate::vm_ops::{
+    attn_flash, attn_focus, attn_linear, attn_mask, attn_multi_head, attn_pool, attn_sparse,
+    attn_topk, attn_window, scaled_dot_product_attn, shamir_split, tensor_broadcast,
+    tensor_quantize, tensor_random,
+};
 
 // ═══════════════════════════════════════════════════════════════
 // TRACE EVENT SYSTEM (v1.1)
@@ -132,6 +142,37 @@ fn op_str(operands: &[Operand], idx: usize) -> Option<&str> {
 /// A callback invoked for each trace event recorded by the VM.
 type TraceHook = Box<dyn Fn(&TraceEvent)>;
 
+/// Cooperative task state for deterministic VM concurrency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Ready,
+    Sleeping,
+    WaitingBarrier,
+    Finished,
+    Killed,
+}
+
+/// A deterministic cooperative task spawned via `X_FORK` or `X_SPAWN`.
+#[derive(Debug, Clone)]
+pub struct ScrawlTask {
+    pub id: u64,
+    pub pc: usize,
+    pub call_stack: Vec<usize>,
+    pub state: TaskState,
+    pub barrier: Option<i64>,
+    pub wake_at_ms: u64,
+}
+
+/// A register watchpoint registered via `S_WATCH`.
+#[derive(Debug, Clone)]
+pub struct Watchpoint {
+    pub reg: u8,
+    pub condition: i64,
+    pub handler: usize,
+    pub last_value: u64,
+    pub triggered_count: u64,
+}
+
 pub struct ScrawlVM {
     pub registers: RegisterFile,
     pub baselines: HashMap<u8, IdentityBaseline>,
@@ -142,6 +183,31 @@ pub struct ScrawlVM {
     pub max_instructions: u64,
     pub instruction_timeout_secs: f64,
     pub backend: MathBackend,
+    /// Deterministic cooperative task table (`X_FORK`/`X_SPAWN`/`X_JOIN`/`X_KILL`/`X_SLEEP`/`X_WAKE`/`X_RESUME`).
+    pub tasks: HashMap<u64, ScrawlTask>,
+    next_task_id: u64,
+    /// Deterministic virtual clock advanced by `X_SLEEP`.
+    pub virtual_clock_ms: u64,
+    /// Pub/sub topic message queues (`S_PUBLISH`/`S_SUBSCRIBE`).
+    pub topics: HashMap<i64, Vec<u64>>,
+    /// Topic subscriber handler PCs in deterministic registration order.
+    pub subscribers: HashMap<i64, Vec<usize>>,
+    /// Active register watchpoints (`S_WATCH`).
+    pub watchpoints: Vec<Watchpoint>,
+    /// Prefetched state addresses (`S_PREFETCH`).
+    pub prefetched_addrs: HashSet<i64>,
+    /// Per-agent tensor mailboxes for `A_SCATTER`/`A_GATHER`/`A_CROSS`.
+    pub agent_tensors: HashMap<(i64, u8), Tensor>,
+    /// Active identity challenge expected proofs (`I_CHALLENGE`/`I_RESPOND`).
+    pub identity_challenges: HashMap<u8, u64>,
+    /// Identity data bindings (`I_BIND`/`I_UNBIND`).
+    pub identity_bindings: HashMap<u8, Vec<(u64, [u8; 32])>>,
+    /// Shamir threshold shares produced by `I_SPLIT`.
+    pub identity_shares: HashMap<u8, Vec<(u64, u64)>>,
+    /// Rotation lineage fingerprints recorded by `I_ROTATE`.
+    pub identity_rotations: HashMap<u8, Vec<[u8; 8]>>,
+    /// Deterministic PRNG state for `T_RANDOM`.
+    pub rng_state: u64,
     trace_events: Vec<TraceEvent>,
     trace_hooks: Vec<TraceHook>,
     call_stack: Vec<usize>,
@@ -154,6 +220,13 @@ pub struct Proposal {
     pub committed: bool,
     pub rejected: bool,
     pub quorum: f64,
+    pub escalation_level: i64,
+    pub timeout_ms: i64,
+    pub revoked: bool,
+    pub vetoed: bool,
+    pub veto_reason: Option<i64>,
+    pub ratified: bool,
+    pub delegations: Vec<i64>,
 }
 
 impl ScrawlVM {
@@ -168,6 +241,19 @@ impl ScrawlVM {
             max_instructions: 1_000_000,
             instruction_timeout_secs: 5.0,
             backend: MathBackend::from_env().unwrap_or_else(MathBackend::default_best),
+            tasks: HashMap::new(),
+            next_task_id: 1,
+            virtual_clock_ms: 0,
+            topics: HashMap::new(),
+            subscribers: HashMap::new(),
+            watchpoints: Vec::new(),
+            prefetched_addrs: HashSet::new(),
+            agent_tensors: HashMap::new(),
+            identity_challenges: HashMap::new(),
+            identity_bindings: HashMap::new(),
+            identity_shares: HashMap::new(),
+            identity_rotations: HashMap::new(),
+            rng_state: 0x5C8A_0116_CAFE_BEEF,
             trace_events: Vec::new(),
             trace_hooks: Vec::new(),
             call_stack: Vec::new(),
@@ -177,6 +263,22 @@ impl ScrawlVM {
     pub fn with_backend(mut self, backend: MathBackend) -> Self {
         self.backend = backend;
         self
+    }
+
+    /// Configure the execution step limit (safety boundary against infinite loops).
+    pub fn with_max_steps(mut self, max_steps: u64) -> Self {
+        self.max_instructions = max_steps;
+        self
+    }
+
+    /// Update the execution step limit.
+    pub fn set_max_steps(&mut self, max_steps: u64) {
+        self.max_instructions = max_steps;
+    }
+
+    /// Seed the deterministic PRNG used by `T_RANDOM`.
+    pub fn set_rng_seed(&mut self, seed: u64) {
+        self.rng_state = seed;
     }
 
     pub fn add_trace_hook<F: Fn(&TraceEvent) + 'static>(&mut self, hook: F) {
@@ -224,11 +326,20 @@ impl ScrawlVM {
         while self.registers.pc < instructions.len()
             && !self.registers.halted
             && result.success
-            && result.instructions_executed < self.max_instructions
         {
+            if result.instructions_executed >= self.max_instructions {
+                self.trap(
+                    result,
+                    format!(
+                        "execution step limit exceeded ({} steps)",
+                        self.max_instructions
+                    ),
+                );
+                break;
+            }
             let inst = instructions[self.registers.pc].clone();
             let inst_start = Instant::now();
-            let jumped = self.execute_instruction(&inst, result);
+            let jumped = self.execute_instruction(&inst, instructions, result);
             result.instructions_executed += 1;
 
             if result.success
@@ -244,14 +355,162 @@ impl ScrawlVM {
                 );
             }
 
+            if result.success && !self.registers.halted {
+                self.check_watchpoints(instructions, result);
+            }
+
             if !self.registers.halted && result.success && !jumped {
                 self.registers.pc += 1;
             }
         }
     }
 
+    fn check_watchpoints(&mut self, program: &[Instruction], result: &mut ExecutionResult) {
+        if self.watchpoints.is_empty() {
+            return;
+        }
+        let mut triggered_handlers: Vec<(usize, u8, u64)> = Vec::new();
+        for wp in &mut self.watchpoints {
+            let cur = self.registers.get_reg(wp.reg);
+            let fired = match wp.condition {
+                0 => cur != wp.last_value,
+                1 => cur != 0 && cur != wp.last_value,
+                cond => cur == (cond as u64) && cur != wp.last_value,
+            };
+            if fired {
+                wp.last_value = cur;
+                wp.triggered_count += 1;
+                triggered_handlers.push((wp.handler, wp.reg, cur));
+            }
+        }
+        for (handler, reg, val) in triggered_handlers {
+            self.emit_trace(
+                TraceSeverity::Info,
+                "state",
+                "watch_triggered",
+                &format!("R{} changed to {} (handler={})", reg, val, handler),
+            );
+            if handler > 0 && handler < program.len() {
+                self.run_handler_subroutine(handler, val, program, result);
+            }
+        }
+    }
+
+    fn run_handler_subroutine(
+        &mut self,
+        handler_pc: usize,
+        msg_val: u64,
+        program: &[Instruction],
+        result: &mut ExecutionResult,
+    ) {
+        let saved_pc = self.registers.pc;
+        let saved_halted = self.registers.halted;
+        let saved_stack = std::mem::take(&mut self.call_stack);
+        // Deliver message/value into R30 for subscriber/watch handlers.
+        self.registers.set_reg(30, msg_val);
+        self.registers.pc = handler_pc;
+        self.registers.halted = false;
+        self.run_loop(program, result);
+        self.registers.pc = saved_pc;
+        self.registers.halted = saved_halted || !result.success;
+        self.call_stack = saved_stack;
+    }
+
+    /// Deterministically step all `Ready` tasks round-robin (by ascending task ID)
+    /// until no ready tasks remain or `max_instructions` is reached.
+    fn run_ready_tasks(&mut self, program: &[Instruction], result: &mut ExecutionResult) {
+        let saved_pc = self.registers.pc;
+        let saved_halted = self.registers.halted;
+        let saved_stack = std::mem::take(&mut self.call_stack);
+
+        loop {
+            let mut ready_ids: Vec<u64> = self
+                .tasks
+                .values()
+                .filter(|t| t.state == TaskState::Ready)
+                .map(|t| t.id)
+                .collect();
+            if ready_ids.is_empty() || !result.success {
+                break;
+            }
+            ready_ids.sort_unstable();
+            for tid in ready_ids {
+                if !result.success {
+                    break;
+                }
+                if result.instructions_executed >= self.max_instructions {
+                    self.trap(
+                        result,
+                        format!(
+                            "execution step limit exceeded ({} steps) during task join",
+                            self.max_instructions
+                        ),
+                    );
+                    break;
+                }
+                let Some(task) = self.tasks.get(&tid).cloned() else {
+                    continue;
+                };
+                if task.state != TaskState::Ready {
+                    continue;
+                }
+                if task.pc >= program.len() {
+                    if let Some(t) = self.tasks.get_mut(&tid) {
+                        t.state = TaskState::Finished;
+                    }
+                    continue;
+                }
+
+                self.registers.pc = task.pc;
+                self.registers.halted = false;
+                self.call_stack = task.call_stack;
+
+                let inst = program[self.registers.pc].clone();
+                let jumped = self.execute_instruction(&inst, program, result);
+                result.instructions_executed += 1;
+
+                let next_state = if !result.success {
+                    TaskState::Finished
+                } else if self.registers.halted {
+                    TaskState::Finished
+                } else if self.registers.pc >= program.len() {
+                    TaskState::Finished
+                } else {
+                    TaskState::Ready
+                };
+                let next_pc = if !jumped && next_state == TaskState::Ready {
+                    self.registers.pc + 1
+                } else {
+                    self.registers.pc
+                };
+                let next_stack = std::mem::take(&mut self.call_stack);
+
+                if let Some(t) = self.tasks.get_mut(&tid) {
+                    if t.state != TaskState::Killed {
+                        t.pc = next_pc;
+                        t.call_stack = next_stack;
+                        t.state = if next_pc >= program.len() {
+                            TaskState::Finished
+                        } else {
+                            next_state
+                        };
+                    }
+                }
+            }
+        }
+
+        self.registers.pc = saved_pc;
+        self.registers.halted = saved_halted || !result.success;
+        self.call_stack = saved_stack;
+    }
+
     /// Returns true if the instruction set PC itself (caller must not increment).
-    fn execute_instruction(&mut self, inst: &Instruction, result: &mut ExecutionResult) -> bool {
+    fn execute_instruction(
+        &mut self,
+        inst: &Instruction,
+        program: &[Instruction],
+        result: &mut ExecutionResult,
+    ) -> bool {
         let ops = &inst.operands;
 
         match inst.opcode {
@@ -409,6 +668,9 @@ impl ScrawlVM {
                     self.proposals.insert(prop_id, Proposal {
                         data, agents: agents.clone(), votes: HashMap::new(),
                         committed: false, rejected: false, quorum: 0.5,
+                        escalation_level: 0, timeout_ms: 0, revoked: false,
+                        vetoed: false, veto_reason: None, ratified: false,
+                        delegations: Vec::new(),
                     });
                     self.emit_trace(TraceSeverity::Info, "consensus", "proposal_created",
                         &format!("Proposal {}: agents={:?}", prop_id, agents));
@@ -1071,16 +1333,900 @@ impl ScrawlVM {
                 }
             }
 
-            // Remaining opcodes: trap with a clear error — never a silent NOP.
-            other => {
-                self.trap(
-                    result,
-                    format!(
-                        "unimplemented opcode {} (0x{:02X}): trapping (not a silent NOP)",
-                        other.mnemonic(),
-                        other.to_byte()
-                    ),
-                );
+
+            // ── Execution Concurrency (v1.6) ──
+            Opcode::Execution(ExecutionOp::Fork) => {
+                if let (Some(branches), Some(target_op)) = (op_int(ops, 0), ops.get(1)) {
+                    let count = branches.clamp(0, 64) as usize;
+                    let targets: Vec<usize> = match target_op {
+                        Operand::List(v) => v.iter().map(|&x| x.max(0) as usize).collect(),
+                        Operand::Int(v) => vec![(*v).max(0) as usize],
+                        Operand::Float(v) => vec![(*v as i64).max(0) as usize],
+                        Operand::Str(_) => vec![],
+                    };
+                    for i in 0..count {
+                        let entry = targets.get(i).or_else(|| targets.first()).copied().unwrap_or(0);
+                        let tid = self.next_task_id;
+                        self.next_task_id += 1;
+                        self.tasks.insert(tid, ScrawlTask {
+                            id: tid,
+                            pc: entry,
+                            call_stack: Vec::new(),
+                            state: TaskState::Ready,
+                            barrier: None,
+                            wake_at_ms: 0,
+                        });
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Info, "execution", "fork",
+                        &format!("Forked {} tasks", count),
+                    );
+                } else {
+                    self.trap(result, "X_FORK requires (branches, targets)".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Join) => {
+                if let Some(barrier) = op_int(ops, 0) {
+                    let timeout_ms = op_int(ops, 1).unwrap_or(0).max(0) as u64;
+                    self.emit_trace(
+                        TraceSeverity::Info, "execution", "join",
+                        &format!("Joining barrier {} (timeout_ms={})", barrier, timeout_ms),
+                    );
+                    self.run_ready_tasks(program, result);
+                } else {
+                    self.trap(result, "X_JOIN requires (barrier, timeout_ms)".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Spawn) => {
+                if let (Some(dst_reg), Some(entry)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let tid = self.next_task_id;
+                    self.next_task_id += 1;
+                    self.tasks.insert(tid, ScrawlTask {
+                        id: tid,
+                        pc: entry.max(0) as usize,
+                        call_stack: Vec::new(),
+                        state: TaskState::Ready,
+                        barrier: None,
+                        wake_at_ms: 0,
+                    });
+                    self.registers.set_reg(dst_reg as u8, tid);
+                    self.emit_trace(
+                        TraceSeverity::Info, "execution", "spawn",
+                        &format!("Spawned task {} at pc {}", tid, entry),
+                    );
+                } else {
+                    self.trap(result, "X_SPAWN requires (dst_reg, entry_pc)".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Kill) => {
+                if let Some(tid_reg) = op_int(ops, 0) {
+                    let tid = self.registers.get_reg(tid_reg as u8);
+                    if let Some(task) = self.tasks.get_mut(&tid) {
+                        task.state = TaskState::Killed;
+                    }
+                    self.emit_trace(TraceSeverity::Info, "execution", "kill", &format!("Killed task {}", tid));
+                } else {
+                    self.trap(result, "X_KILL requires task_id_reg".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Sleep) => {
+                if let Some(ms) = op_int(ops, 0) {
+                    self.virtual_clock_ms = self.virtual_clock_ms.saturating_add(ms.max(0) as u64);
+                    self.emit_trace(
+                        TraceSeverity::Debug, "execution", "sleep",
+                        &format!("Virtual clock advanced by {}ms to {}ms", ms, self.virtual_clock_ms),
+                    );
+                } else {
+                    self.trap(result, "X_SLEEP requires duration_ms".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Wake) => {
+                if let Some(tid_reg) = op_int(ops, 0) {
+                    let tid = self.registers.get_reg(tid_reg as u8);
+                    if let Some(task) = self.tasks.get_mut(&tid) {
+                        if task.state == TaskState::Sleeping {
+                            task.state = TaskState::Ready;
+                        }
+                    }
+                    self.emit_trace(TraceSeverity::Info, "execution", "wake", &format!("Woke task {}", tid));
+                } else {
+                    self.trap(result, "X_WAKE requires task_id_reg".into());
+                }
+            }
+            Opcode::Execution(ExecutionOp::Resume) => {
+                if let Some(tid_reg) = op_int(ops, 0) {
+                    let tid = self.registers.get_reg(tid_reg as u8);
+                    if let Some(task) = self.tasks.get_mut(&tid) {
+                        if matches!(task.state, TaskState::Sleeping | TaskState::WaitingBarrier) {
+                            task.state = TaskState::Ready;
+                        }
+                    }
+                    self.emit_trace(TraceSeverity::Info, "execution", "resume", &format!("Resumed task {}", tid));
+                } else {
+                    self.trap(result, "X_RESUME requires task_id_reg".into());
+                }
+            }
+
+            // ── Identity Extensions (v1.6) ──
+            Opcode::Identity(IdentityOp::Reconstruct) => {
+                if let (Some(cr_dst), Some(cr_src), Some(delta_reg)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let delta = self.registers.get_reg(delta_reg as u8);
+                    let (seed, depth) = self
+                        .baselines
+                        .get(&(cr_src as u8))
+                        .map(|b| (b.seed.wrapping_add(delta), b.depth))
+                        .unwrap_or((delta, 16));
+                    let baseline = IdentityBaseline::new(seed, depth);
+                    let fp = baseline.fingerprint.to_vec();
+                    self.baselines.insert(cr_dst as u8, baseline);
+                    self.registers.set_creg(cr_dst as u8, fp);
+                } else {
+                    self.trap(result, "I_RECONSTRUCT requires (cr_dst, cr_src, delta_reg)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Rotate) => {
+                if let (Some(cr_dst), Some(cr_src), Some(params_reg)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let params = self.registers.get_reg(params_reg as u8);
+                    let (old_fp, depth) = self
+                        .baselines
+                        .get(&(cr_src as u8))
+                        .map(|b| (b.fingerprint, b.depth))
+                        .unwrap_or(([0u8; 8], 16));
+                    let mut material = Vec::with_capacity(16);
+                    material.extend_from_slice(&old_fp);
+                    material.extend_from_slice(&params.to_le_bytes());
+                    let h = sha256(&material);
+                    let new_seed = u64::from_le_bytes(h[..8].try_into().unwrap());
+                    let baseline = IdentityBaseline::new(new_seed, depth);
+                    let fp = baseline.fingerprint;
+                    self.identity_rotations.entry(cr_dst as u8).or_default().push(old_fp);
+                    self.baselines.insert(cr_dst as u8, baseline);
+                    self.registers.set_creg(cr_dst as u8, fp.to_vec());
+                } else {
+                    self.trap(result, "I_ROTATE requires (cr_dst, cr_src, params_reg)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Challenge) => {
+                if let (Some(cr), Some(nonce)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let fp = self
+                        .baselines
+                        .get(&(cr as u8))
+                        .map(|b| b.fingerprint)
+                        .unwrap_or([0u8; 8]);
+                    let mut msg = Vec::with_capacity(16);
+                    msg.extend_from_slice(&fp);
+                    msg.extend_from_slice(&(nonce as u64).to_le_bytes());
+                    let h = sha256(&msg);
+                    let expected = u64::from_le_bytes(h[..8].try_into().unwrap());
+                    self.identity_challenges.insert(cr as u8, expected);
+                } else {
+                    self.trap(result, "I_CHALLENGE requires (cr, nonce)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Respond) => {
+                if let (Some(cr), Some(proof_reg)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let expected = self.identity_challenges.get(&(cr as u8)).copied().unwrap_or(0);
+                    let cur = self.registers.get_reg(proof_reg as u8);
+                    if cur == 0 {
+                        // Prover mode: compute and store the proof in proof_reg.
+                        self.registers.set_reg(proof_reg as u8, expected);
+                    } else {
+                        // Verifier mode: compare proof against expected challenge.
+                        let ok = u64::from(cur == expected && self.identity_challenges.contains_key(&(cr as u8)));
+                        self.registers.set_reg(proof_reg as u8, ok);
+                    }
+                } else {
+                    self.trap(result, "I_RESPOND requires (cr, proof_reg)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Bind) => {
+                if let (Some(cr), Some(data_reg)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let data = self.registers.get_reg(data_reg as u8);
+                    let fp = self
+                        .baselines
+                        .get(&(cr as u8))
+                        .map(|b| b.fingerprint)
+                        .unwrap_or([0u8; 8]);
+                    let mut msg = Vec::with_capacity(16);
+                    msg.extend_from_slice(&fp);
+                    msg.extend_from_slice(&data.to_le_bytes());
+                    let tag = sha256(&msg);
+                    self.identity_bindings.entry(cr as u8).or_default().push((data, tag));
+                } else {
+                    self.trap(result, "I_BIND requires (cr, data_reg)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Unbind) => {
+                if let (Some(cr), Some(data_reg)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let data = self.registers.get_reg(data_reg as u8);
+                    if let Some(list) = self.identity_bindings.get_mut(&(cr as u8)) {
+                        list.retain(|(d, _)| *d != data);
+                    }
+                } else {
+                    self.trap(result, "I_UNBIND requires (cr, data_reg)".into());
+                }
+            }
+            Opcode::Identity(IdentityOp::Split) => {
+                if let (Some(cr), Some(n), Some(threshold)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let n_u = n.max(1) as usize;
+                    let t_u = threshold.clamp(1, n_u as i64) as usize;
+                    let secret = self
+                        .baselines
+                        .get(&(cr as u8))
+                        .map(|b| b.seed)
+                        .unwrap_or(0xCAFE);
+                    match shamir_split(secret, n_u, t_u) {
+                        Ok(shares) => {
+                            self.identity_shares.insert(cr as u8, shares);
+                        }
+                        Err(e) => self.trap(result, e),
+                    }
+                } else {
+                    self.trap(result, "I_SPLIT requires (cr, n, threshold)".into());
+                }
+            }
+
+            // ── Consensus Extensions (v1.6) ──
+            Opcode::Consensus(ConsensusOp::Escalate) => {
+                if let (Some(prop_id), Some(level)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        p.escalation_level = level;
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Warn, "consensus", "escalated",
+                        &format!("Proposal {} escalated to level {}", prop_id, level),
+                    );
+                } else {
+                    self.trap(result, "C_ESCALATE requires (prop_id, level)".into());
+                }
+            }
+            Opcode::Consensus(ConsensusOp::Timeout) => {
+                if let (Some(prop_id), Some(ms)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        p.timeout_ms = ms;
+                        if ms <= 0 {
+                            p.rejected = true;
+                        }
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Warn, "consensus", "timeout",
+                        &format!("Proposal {} timeout set to {}ms", prop_id, ms),
+                    );
+                } else {
+                    self.trap(result, "C_TIMEOUT requires (prop_id, ms)".into());
+                }
+            }
+            Opcode::Consensus(ConsensusOp::Revoke) => {
+                if let Some(prop_id) = op_int(ops, 0) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        p.revoked = true;
+                        p.committed = false;
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Warn, "consensus", "revoked",
+                        &format!("Proposal {} revoked", prop_id),
+                    );
+                } else {
+                    self.trap(result, "C_REVOKE requires prop_id".into());
+                }
+            }
+            Opcode::Consensus(ConsensusOp::Delegate) => {
+                if let (Some(prop_id), Some(to_agent)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        p.delegations.push(to_agent);
+                        if !p.agents.contains(&to_agent) {
+                            p.agents.push(to_agent);
+                        }
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Info, "consensus", "delegated",
+                        &format!("Proposal {} delegated to agent {}", prop_id, to_agent),
+                    );
+                } else {
+                    self.trap(result, "C_DELEGATE requires (prop_id, to_agent)".into());
+                }
+            }
+            Opcode::Consensus(ConsensusOp::Veto) => {
+                if let (Some(prop_id), Some(reason)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        p.vetoed = true;
+                        p.veto_reason = Some(reason);
+                        p.committed = false;
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Warn, "consensus", "vetoed",
+                        &format!("Proposal {} vetoed (reason={})", prop_id, reason),
+                    );
+                } else {
+                    self.trap(result, "C_VETO requires (prop_id, reason)".into());
+                }
+            }
+            Opcode::Consensus(ConsensusOp::Ratify) => {
+                if let Some(prop_id) = op_int(ops, 0) {
+                    if let Some(p) = self.proposals.get_mut(&prop_id) {
+                        if !p.rejected && !p.revoked && !p.vetoed {
+                            p.ratified = true;
+                            p.committed = true;
+                        }
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Info, "consensus", "ratified",
+                        &format!("Proposal {} ratified", prop_id),
+                    );
+                } else {
+                    self.trap(result, "C_RATIFY requires prop_id".into());
+                }
+            }
+
+            // ── Tensor Extensions (v1.6) ──
+            Opcode::Tensor(TensorOp::Quantize) => {
+                if let (Some(dst), Some(src), Some(bits)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let scheme = op_int(ops, 3).unwrap_or(0);
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match tensor_quantize(&t, bits, scheme) {
+                            Ok(q) => self.registers.set_treg(dst as u8, q),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "T_QUANTIZE requires (dst, src, bits[, scheme])".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Broadcast) => {
+                if let (Some(dst), Some(src), Some(dims)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_list(ops, 2))
+                {
+                    let shape: Vec<usize> = dims.into_iter().map(|d| d.max(1) as usize).collect();
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match tensor_broadcast(&t, &shape) {
+                            Ok(b) => self.registers.set_treg(dst as u8, b),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "T_BROADCAST requires (dst, src, shape)".into());
+                }
+            }
+            Opcode::Tensor(TensorOp::Random) => {
+                if let (Some(dst), Some(dims)) = (op_int(ops, 0), op_list(ops, 1)) {
+                    let dist = op_int(ops, 2).unwrap_or(0);
+                    let shape: Vec<usize> = dims.into_iter().map(|d| d.max(1) as usize).collect();
+                    match tensor_random(shape, dist, &mut self.rng_state) {
+                        Ok(t) => self.registers.set_treg(dst as u8, t),
+                        Err(e) => self.trap(result, e),
+                    }
+                } else {
+                    self.trap(result, "T_RANDOM requires (dst, shape[, dist])".into());
+                }
+            }
+
+            // ── Attention Extensions (v1.6) ──
+            Opcode::Attention(AttentionOp::Mask) => {
+                if let (Some(dst), Some(src), Some(mode)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match attn_mask(&t, mode) {
+                            Ok(m) => self.registers.set_treg(dst as u8, m),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_MASK requires (dst, src, mode)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Focus) => {
+                if let (Some(target), Some(indices), Some(weight)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_float(ops, 2))
+                {
+                    if let (Some(t), Some(idx_t)) = (
+                        self.registers.get_treg(target as u8).cloned(),
+                        self.registers.get_treg(indices as u8).cloned(),
+                    ) {
+                        match attn_focus(&t, &idx_t, weight) {
+                            Ok(out) => self.registers.set_treg(target as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_FOCUS requires (target, indices, weight)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Scatter) => {
+                if let (Some(src), Some(agents), Some(dst)) =
+                    (op_int(ops, 0), op_list(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        let n = agents.len().max(1);
+                        if t.ndim() == 2 && t.shape[0] >= n {
+                            let rows_per = t.shape[0] / n;
+                            let cols = t.shape[1];
+                            for (i, &ag) in agents.iter().enumerate() {
+                                let r_start = i * rows_per;
+                                let r_end = if i + 1 == n { t.shape[0] } else { (i + 1) * rows_per };
+                                let slice = t.data[r_start * cols..r_end * cols].to_vec();
+                                if let Ok(chunk) = Tensor::new(slice, vec![r_end - r_start, cols]) {
+                                    self.agent_tensors.insert((ag, dst as u8), chunk);
+                                }
+                            }
+                        } else {
+                            for &ag in &agents {
+                                self.agent_tensors.insert((ag, dst as u8), t.clone());
+                            }
+                        }
+                        self.registers.set_treg(dst as u8, t);
+                    }
+                } else {
+                    self.trap(result, "A_SCATTER requires (src, agents, dst)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Gather) => {
+                if let (Some(dst), Some(agents), Some(src)) =
+                    (op_int(ops, 0), op_list(ops, 1), op_int(ops, 2))
+                {
+                    let mut chunks: Vec<Tensor> = Vec::new();
+                    for &ag in &agents {
+                        if let Some(t) = self.agent_tensors.get(&(ag, src as u8)) {
+                            chunks.push(t.clone());
+                        } else if let Some(t) = self.registers.get_treg(src as u8) {
+                            chunks.push(t.clone());
+                        }
+                    }
+                    if !chunks.is_empty() {
+                        if chunks[0].ndim() == 2 {
+                            let cols = chunks[0].shape[1];
+                            let mut total_rows = 0usize;
+                            let mut data = Vec::new();
+                            for c in &chunks {
+                                if c.ndim() == 2 && c.shape[1] == cols {
+                                    total_rows += c.shape[0];
+                                    data.extend_from_slice(&c.data);
+                                }
+                            }
+                            if let Ok(g) = Tensor::new(data, vec![total_rows, cols]) {
+                                self.registers.set_treg(dst as u8, g);
+                            }
+                        } else {
+                            let mut data = Vec::new();
+                            for c in &chunks {
+                                data.extend_from_slice(&c.data);
+                            }
+                            let len = data.len();
+                            if let Ok(g) = Tensor::new(data, vec![len]) {
+                                self.registers.set_treg(dst as u8, g);
+                            }
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_GATHER requires (dst, agents, src)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Cross) => {
+                if let (Some(q_idx), Some(kv_idx), Some(dst_idx)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let agent = op_int(ops, 3).unwrap_or(0);
+                    let q = self.registers.get_treg(q_idx as u8).cloned();
+                    let kv = self
+                        .agent_tensors
+                        .get(&(agent, kv_idx as u8))
+                        .cloned()
+                        .or_else(|| self.registers.get_treg(kv_idx as u8).cloned());
+                    if let (Some(q), Some(kv)) = (q, kv) {
+                        match scaled_dot_product_attn(self.backend, &q, &kv, &kv) {
+                            Ok(out) => self.registers.set_treg(dst_idx as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_CROSS requires (q, kv, dst[, agent])".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::MultiHead) => {
+                if let (Some(src), Some(dst), Some(heads)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match attn_multi_head(self.backend, &t, heads.max(1) as usize) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_MULTI requires (src, dst, heads)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Sparse) => {
+                if let (Some(q), Some(k), Some(v), Some(dst)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2), op_int(ops, 3))
+                {
+                    if let (Some(qt), Some(kt), Some(vt)) = (
+                        self.registers.get_treg(q as u8).cloned(),
+                        self.registers.get_treg(k as u8).cloned(),
+                        self.registers.get_treg(v as u8).cloned(),
+                    ) {
+                        match attn_sparse(self.backend, &qt, &kt, &vt) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_SPARSE requires (q, k, v, dst)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Linear) => {
+                if let (Some(q), Some(k), Some(dst)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let (Some(qt), Some(kt)) = (
+                        self.registers.get_treg(q as u8).cloned(),
+                        self.registers.get_treg(k as u8).cloned(),
+                    ) {
+                        match attn_linear(&qt, &kt, &kt) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_LINEAR requires (q, k, dst)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Flash) => {
+                if let (Some(q), Some(k), Some(v), Some(dst)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2), op_int(ops, 3))
+                {
+                    if let (Some(qt), Some(kt), Some(vt)) = (
+                        self.registers.get_treg(q as u8).cloned(),
+                        self.registers.get_treg(k as u8).cloned(),
+                        self.registers.get_treg(v as u8).cloned(),
+                    ) {
+                        match attn_flash(&qt, &kt, &vt) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_FLASH requires (q, k, v, dst)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Window) => {
+                if let (Some(src), Some(dst), Some(size)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match attn_window(&t, size.max(0) as usize) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_WINDOW requires (src, dst, size)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::Pool) => {
+                if let (Some(src), Some(dst), Some(mode)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match attn_pool(&t, mode) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_POOL requires (src, dst, mode)".into());
+                }
+            }
+            Opcode::Attention(AttentionOp::TopK) => {
+                if let (Some(src), Some(dst), Some(k)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match attn_topk(&t, k.max(1) as usize) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "A_TOPK requires (src, dst, k)".into());
+                }
+            }
+
+            // ── State & Messaging Extensions (v1.6) ──
+            Opcode::State(StateOp::Delta) => {
+                if let (Some(dst), Some(base_r), Some(target_r)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let a = self.registers.get_reg(base_r as u8);
+                    let b = self.registers.get_reg(target_r as u8);
+                    self.registers.set_reg(dst as u8, b.wrapping_sub(a));
+                } else {
+                    self.trap(result, "S_DELTA requires (dst, base_reg, target_reg)".into());
+                }
+            }
+            Opcode::State(StateOp::Apply) => {
+                if let (Some(dst), Some(base_r), Some(delta_r)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let a = self.registers.get_reg(base_r as u8);
+                    let d = self.registers.get_reg(delta_r as u8);
+                    self.registers.set_reg(dst as u8, a.wrapping_add(d));
+                } else {
+                    self.trap(result, "S_APPLY requires (dst, base_reg, delta_reg)".into());
+                }
+            }
+            Opcode::State(StateOp::Publish) => {
+                if let (Some(val_reg), Some(topic)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let val = self.registers.get_reg(val_reg as u8);
+                    self.topics.entry(topic).or_default().push(val);
+                    self.emit_trace(
+                        TraceSeverity::Info, "state", "publish",
+                        &format!("Published {} to topic {}", val, topic),
+                    );
+                    let handlers = self.subscribers.get(&topic).cloned().unwrap_or_default();
+                    for h in handlers {
+                        if h > 0 && h < program.len() {
+                            self.run_handler_subroutine(h, val, program, result);
+                        }
+                    }
+                } else {
+                    self.trap(result, "S_PUBLISH requires (val_reg, topic)".into());
+                }
+            }
+            Opcode::State(StateOp::Subscribe) => {
+                if let (Some(topic), Some(handler)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    let h = handler.max(0) as usize;
+                    let entry = self.subscribers.entry(topic).or_default();
+                    if !entry.contains(&h) {
+                        entry.push(h);
+                    }
+                    self.emit_trace(
+                        TraceSeverity::Info, "state", "subscribe",
+                        &format!("Subscribed handler {} to topic {}", h, topic),
+                    );
+                } else {
+                    self.trap(result, "S_SUBSCRIBE requires (topic, handler)".into());
+                }
+            }
+            Opcode::State(StateOp::Watch) => {
+                if let (Some(reg), Some(cond), Some(handler)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2))
+                {
+                    let cur = self.registers.get_reg(reg as u8);
+                    self.watchpoints.push(Watchpoint {
+                        reg: reg as u8,
+                        condition: cond,
+                        handler: handler.max(0) as usize,
+                        last_value: cur,
+                        triggered_count: 0,
+                    });
+                } else {
+                    self.trap(result, "S_WATCH requires (reg, condition, handler)".into());
+                }
+            }
+            Opcode::State(StateOp::Prefetch) => {
+                if let Some(addr) = op_int(ops, 0) {
+                    self.prefetched_addrs.insert(addr);
+                    self.emit_trace(
+                        TraceSeverity::Debug, "state", "prefetch",
+                        &format!("Prefetched address {}", addr),
+                    );
+                } else {
+                    self.trap(result, "S_PREFETCH requires addr".into());
+                }
+            }
+
+            // ── VecMatrix Linear Algebra Extension (0x80–0x8E) ──
+            Opcode::LinAlg(LinAlgOp::Solve) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    if let (Some(ta), Some(tb)) = (
+                        self.registers.get_treg(a as u8).cloned(),
+                        self.registers.get_treg(b as u8).cloned(),
+                    ) {
+                        match linalg_solve(&ta, &tb) {
+                            Ok(x) => self.registers.set_treg(dst as u8, x),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_SOLVE requires (dst, a, b)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::LstSq) => {
+                if let (Some(dst), Some(a), Some(b)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    if let (Some(ta), Some(tb)) = (
+                        self.registers.get_treg(a as u8).cloned(),
+                        self.registers.get_treg(b as u8).cloned(),
+                    ) {
+                        match linalg_lstsq(&ta, &tb) {
+                            Ok(x) => self.registers.set_treg(dst as u8, x),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_LSTSQ requires (dst, a, b)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::Inv) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_inv(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_INV requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::Pinv) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_pinv(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_PINV requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::NullSpace) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_nullspace(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_NULLSPACE requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::ColSpace) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_colspace(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_COLSPACE requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::RowSpace) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_rowspace(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_ROWSPACE requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::GramSchmidt) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_gram_schmidt(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_GRAM_SCHMIDT requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::MatPow) => {
+                if let (Some(dst), Some(src), Some(exp)) = (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_mat_pow(&t, exp) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_MATPOW requires (dst, src, exp)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::MatExp) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_mat_exp(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_MATEXP requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::MatLog) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_mat_log(&t) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_MATLOG requires (dst, src)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::Det) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_det(&t) {
+                            Ok(d) => self.registers.set_freg(dst as u8, d),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_DET requires (dst_reg, src_treg)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::Trace) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_trace(&t) {
+                            Ok(tr) => self.registers.set_freg(dst as u8, tr),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_TRACE requires (dst_reg, src_treg)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::Rank) => {
+                if let (Some(dst), Some(src)) = (op_int(ops, 0), op_int(ops, 1)) {
+                    if let Some(t) = self.registers.get_treg(src as u8).cloned() {
+                        match linalg_rank(&t, 1e-10) {
+                            Ok(r) => self.registers.set_reg(dst as u8, r as u64),
+                            Err(e) => self.trap(result, e),
+                        }
+                    }
+                } else {
+                    self.trap(result, "LA_RANK requires (dst_reg, src_treg)".into());
+                }
+            }
+            Opcode::LinAlg(LinAlgOp::ComplexOp) => {
+                if let (Some(dst), Some(a), Some(b), Some(op_code)) =
+                    (op_int(ops, 0), op_int(ops, 1), op_int(ops, 2), op_int(ops, 3))
+                {
+                    let cop = match op_code {
+                        0 => Some(ComplexMatrixOp::Add),
+                        1 => Some(ComplexMatrixOp::Sub),
+                        2 => Some(ComplexMatrixOp::Mul),
+                        3 => Some(ComplexMatrixOp::MatMul),
+                        4 => Some(ComplexMatrixOp::Conj),
+                        5 => Some(ComplexMatrixOp::Abs),
+                        6 => Some(ComplexMatrixOp::Inv),
+                        7 => Some(ComplexMatrixOp::Solve),
+                        8 => Some(ComplexMatrixOp::Exp),
+                        _ => None,
+                    };
+                    if let (Some(cop), Some(ta)) = (cop, self.registers.get_treg(a as u8).cloned()) {
+                        let tb = self.registers.get_treg(b as u8).cloned();
+                        match linalg_complex_op(&ta, tb.as_ref(), cop) {
+                            Ok(out) => self.registers.set_treg(dst as u8, out),
+                            Err(e) => self.trap(result, e),
+                        }
+                    } else if cop.is_none() {
+                        self.trap(result, format!("LA_COMPLEX: unknown op {}", op_code));
+                    }
+                } else {
+                    self.trap(result, "LA_COMPLEX requires (dst, a, b, op)".into());
+                }
             }
         }
         false
@@ -1144,8 +2290,17 @@ pub fn unimplemented_opcodes() -> Vec<Opcode> {
         .collect()
 }
 
-/// Opcodes the VM actually executes (plus LEX_CALL, which is not a base opcode).
+/// Opcodes the VM actually executes (all 84 base opcodes + LEX_CALL + Scalar + LinAlg).
 pub fn implemented_opcodes() -> Vec<Opcode> {
+    let mut ops = crate::opcodes::all_base_opcodes();
+    ops.push(Opcode::Lexicon(LexiconOp::Call));
+    ops.extend(crate::opcodes::all_scalar_opcodes());
+    ops.extend(crate::opcodes::all_linalg_opcodes());
+    ops
+}
+
+#[allow(dead_code)]
+fn _legacy_implemented_list_unused() -> Vec<Opcode> {
     use Opcode::*;
     vec![
         Execution(ExecutionOp::Nop),
@@ -1315,24 +2470,25 @@ mod tests {
     }
 
     #[test]
-    fn test_unimplemented_opcode_traps() {
-        let mut vm = ScrawlVM::new();
-        let result = vm.execute(&[
-            Instruction::new(Opcode::Execution(ExecutionOp::Fork), vec![]),
-        ]);
-        assert!(!result.success);
-        assert!(result.error_message.contains("unimplemented"));
-        assert!(result.error_message.contains("X_FORK"));
-        assert!(vm.registers.halted);
+    fn test_all_base_opcodes_are_implemented() {
+        assert!(
+            unimplemented_opcodes().is_empty(),
+            "expected all 84 base opcodes implemented, remaining: {:?}",
+            unimplemented_opcodes()
+        );
     }
 
     #[test]
-    fn test_every_unimplemented_opcode_traps() {
-        for op in unimplemented_opcodes() {
-            let mut vm = ScrawlVM::new();
-            let result = vm.execute(&[Instruction::new(op, vec![])]);
-            assert!(!result.success, "{} should trap", op.mnemonic());
-        }
+    fn test_step_limit_traps_infinite_loop() {
+        let mut vm = ScrawlVM::new().with_max_steps(25);
+        vm.registers.set_reg(0, 1);
+        let result = vm.execute(&[
+            Instruction::new(Opcode::Execution(ExecutionOp::Branch), vec![Operand::Int(0), Operand::Int(0)]),
+        ]);
+        assert!(!result.success, "infinite loop must trap on step limit");
+        assert!(result.error_message.contains("step limit exceeded"), "{}", result.error_message);
+        assert_eq!(result.instructions_executed, 25);
+        assert!(vm.registers.halted);
     }
 
     #[test]
@@ -1395,7 +2551,7 @@ mod tests {
         assert_eq!(base.len(), 84);
         let impld: Vec<_> = implemented_opcodes()
             .into_iter()
-            .filter(|o| !matches!(o, Opcode::Lexicon(_) | Opcode::Scalar(_)))
+            .filter(|o| !matches!(o, Opcode::Lexicon(_) | Opcode::Scalar(_) | Opcode::LinAlg(_)))
             .collect();
         let unimpl = unimplemented_opcodes();
         assert_eq!(impld.len() + unimpl.len(), 84);
