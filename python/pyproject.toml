@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrawl"
+version = "1.6.0"
+description = "SCRAWL v1.6 — Structured Compressed Runtime for Agent-to-Agent Workload Language (Python implementation)"
+readme = "../README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Michael L. McKnight (ML)", email = "ml.innovations.research.lab@gmail.com" },
+    { name = "Korg (AI assistant, Grok Bot)" },
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scrawl*"]
